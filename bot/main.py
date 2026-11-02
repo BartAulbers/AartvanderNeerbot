@@ -123,6 +123,14 @@ def get_reminder_settings_keyboard(current_day: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
+BOLD_DIGITS = str.maketrans("0123456789", "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵")
+
+
+def to_bold_digits(num: int) -> str:
+    """Converts an integer to unicode mathematical bold digits (e.g. 1 -> 𝟭)."""
+    return str(num).translate(BOLD_DIGITS)
+
+
 def build_menu_keyboard(weeks: List[Dict], current_week_idx: int, selected_dishes: Set[int]) -> InlineKeyboardMarkup:
     """Builds inline keyboard for week switching and dish selection."""
     buttons = []
@@ -147,7 +155,9 @@ def build_menu_keyboard(weeks: List[Dict], current_week_idx: int, selected_dishe
         for d in dishes:
             idx = d["index"]
             is_sel = idx in selected_dishes
-            btn_text = f"✅ {idx}" if is_sel else f"[{idx}]"
+            # When selected: bold unicode number with checkmark, e.g. '✅ 𝟭'
+            # When unselected: plain bracketed number, e.g. '[1]'
+            btn_text = f"✅ {to_bold_digits(idx)}" if is_sel else f"[{idx}]"
             current_row.append(InlineKeyboardButton(btn_text, callback_data=f"toggle_{current_week_idx}_{idx}"))
             if len(current_row) == 5:
                 dish_rows.append(current_row)
@@ -304,16 +314,23 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cached_menus["data"] = menus["weeks"]
 
     current_week_idx = 0
-    active_selections[chat_id] = {"week_index": current_week_idx, "selected": set()}
-
     current_week = menus["weeks"][0]
     initial_selected = {d["index"] for d in current_week.get("dishes", []) if d.get("is_selected")}
-    active_selections[chat_id] = {"week_index": current_week_idx, "selected": set(initial_selected)}
 
-    menu_text = notifier.format_menu_text(current_week)
+    user_state = active_selections.setdefault(chat_id, {"week_index": current_week_idx, "weeks": {}})
+    user_state["week_index"] = current_week_idx
+    selections_by_week = user_state.setdefault("weeks", {})
+    selections_by_week[current_week_idx] = set(initial_selected)
+    user_state["selected"] = selections_by_week[current_week_idx]
+
+    menu_text = notifier.format_menu_text(current_week, selected_indices=initial_selected)
     keyboard = build_menu_keyboard(menus["weeks"], current_week_idx, initial_selected)
 
-    await wait_msg.edit_text(menu_text, reply_markup=keyboard, parse_mode="Markdown")
+    try:
+        await wait_msg.edit_text(menu_text, reply_markup=keyboard, parse_mode="Markdown")
+    except Exception as e:
+        logger.warning(f"Failed to send menu with Markdown: {e}")
+        await wait_msg.edit_text(menu_text.replace("*", "").replace("_", ""), reply_markup=keyboard)
 
 
 async def kies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -352,6 +369,15 @@ async def kies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     success, msg, titles = await checker.select_and_save_meals(numbers, week_index=week_idx)
 
     if success:
+        weeks = cached_menus.get("data")
+        if weeks and week_idx < len(weeks):
+            for d in weeks[week_idx].get("dishes", []):
+                d["is_selected"] = d.get("index") in numbers
+        if chat_id in active_selections:
+            active_selections[chat_id].setdefault("weeks", {})[week_idx] = set(numbers)
+            if active_selections[chat_id].get("week_index") == week_idx:
+                active_selections[chat_id]["selected"] = set(numbers)
+
         dishes_str = "\n".join([f"• *{t}*" for t in titles])
         text = (
             f"🎉 *Gelukt! Maaltijden zijn opgeslagen bij MarleenKookt!*\n\n"
@@ -633,18 +659,19 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Week switching / dish menu
-    user_state = active_selections.setdefault(chat_id, {"week_index": 0, "selected": set()})
+    user_state = active_selections.setdefault(chat_id, {"week_index": 0, "weeks": {}})
+    selections_by_week = user_state.setdefault("weeks", {})
 
     if data.startswith("show_menu_") or data.startswith("menu_week_") or data.startswith("reload_menu_"):
         w_idx = int(data.split("_")[-1])
         user_state["week_index"] = w_idx
-        await query.edit_message_text(
-            "⏳ *We halen informatie op bij MarleenKookt, een ogenblik geduld alstublieft...*",
-            parse_mode="Markdown"
-        )
 
         weeks = cached_menus.get("data")
         if not weeks or data.startswith("reload_menu_"):
+            await query.edit_message_text(
+                "⏳ *We halen informatie op bij MarleenKookt, een ogenblik geduld alstublieft...*",
+                parse_mode="Markdown"
+            )
             fresh = await checker.get_all_menus()
             if "weeks" in fresh:
                 weeks = fresh["weeks"]
@@ -655,11 +682,23 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         current_week = next((w for w in weeks if w["week_index"] == w_idx), weeks[0])
         initial_selected = {d["index"] for d in current_week.get("dishes", []) if d.get("is_selected")}
-        user_state["selected"] = set(initial_selected)
 
-        menu_text = notifier.format_menu_text(current_week)
-        keyboard = build_menu_keyboard(weeks, w_idx, user_state["selected"])
-        await query.edit_message_text(menu_text, reply_markup=keyboard, parse_mode="Markdown")
+        # If reloading or not yet set for this week, initialize from scraped status
+        if data.startswith("reload_menu_") or w_idx not in selections_by_week:
+            selections_by_week[w_idx] = set(initial_selected)
+
+        selected_dishes = selections_by_week[w_idx]
+        user_state["selected"] = selected_dishes
+
+        menu_text = notifier.format_menu_text(current_week, selected_indices=selected_dishes)
+        keyboard = build_menu_keyboard(weeks, w_idx, selected_dishes)
+
+        try:
+            await query.edit_message_text(menu_text, reply_markup=keyboard, parse_mode="Markdown")
+        except Exception as e:
+            if "Message is not modified" not in str(e):
+                logger.warning(f"Failed to edit message with Markdown: {e}")
+                await query.edit_message_text(menu_text.replace("*", "").replace("_", ""), reply_markup=keyboard)
         return
 
     if data.startswith("toggle_"):
@@ -667,24 +706,63 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         w_idx = int(parts[1])
         dish_idx = int(parts[2])
 
-        if dish_idx in user_state["selected"]:
-            user_state["selected"].remove(dish_idx)
-        else:
-            user_state["selected"].add(dish_idx)
+        weeks = cached_menus.get("data")
+        if not weeks:
+            await query.edit_message_text(
+                "⏳ *We halen informatie op bij MarleenKookt, een ogenblik geduld alstublieft...*",
+                parse_mode="Markdown"
+            )
+            fresh = await checker.get_all_menus()
+            if "weeks" in fresh:
+                weeks = fresh["weeks"]
+                cached_menus["data"] = weeks
+            else:
+                await query.answer("❌ Menu kon niet worden geladen. Probeer /maaltijden opnieuw.", show_alert=True)
+                return
 
         current_week = next((w for w in weeks if w["week_index"] == w_idx), weeks[0])
-        menu_text = notifier.format_menu_text(current_week)
-        if user_state["selected"]:
-            sel_sorted = sorted(list(user_state["selected"]))
-            menu_text += f"\n\n🎯 *Jouw selectie:* Gerechten `{sel_sorted}`"
+        user_state["week_index"] = w_idx
 
-        keyboard = build_menu_keyboard(weeks, w_idx, user_state["selected"])
-        await query.edit_message_text(menu_text, reply_markup=keyboard, parse_mode="Markdown")
+        # Ensure selections set exists for this week
+        if w_idx not in selections_by_week:
+            initial_selected = {d["index"] for d in current_week.get("dishes", []) if d.get("is_selected")}
+            selections_by_week[w_idx] = set(initial_selected)
+
+        selected_dishes = selections_by_week[w_idx]
+
+        if dish_idx in selected_dishes:
+            selected_dishes.remove(dish_idx)
+        else:
+            selected_dishes.add(dish_idx)
+
+        user_state["selected"] = selected_dishes
+
+        menu_text = notifier.format_menu_text(current_week, selected_indices=selected_dishes)
+        keyboard = build_menu_keyboard(weeks, w_idx, selected_dishes)
+
+        try:
+            await query.edit_message_text(menu_text, reply_markup=keyboard, parse_mode="Markdown")
+        except Exception as e:
+            if "Message is not modified" not in str(e):
+                logger.warning(f"Failed to edit message with Markdown: {e}")
+                await query.edit_message_text(menu_text.replace("*", "").replace("_", ""), reply_markup=keyboard)
         return
 
     if data.startswith("save_"):
         w_idx = int(data.split("_")[-1])
-        selected_indices = sorted(list(user_state.get("selected", set())))
+
+        weeks = cached_menus.get("data")
+        if not weeks:
+            fresh = await checker.get_all_menus()
+            if "weeks" in fresh:
+                weeks = fresh["weeks"]
+                cached_menus["data"] = fresh["weeks"]
+            else:
+                await query.answer("❌ Menu kon niet worden geladen.", show_alert=True)
+                return
+
+        selected_dishes = selections_by_week.get(w_idx, user_state.get("selected", set()))
+        selected_indices = sorted(list(selected_dishes))
 
         if not selected_indices:
             await query.answer("Kies eerst minimaal 1 gerecht door op de nummers te tikken!", show_alert=True)
@@ -702,6 +780,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         success, msg, titles = await checker.select_and_save_meals(selected_indices, week_index=w_idx)
 
         if success:
+            # Update cache so newly saved meals are reflected as selected
+            if weeks and w_idx < len(weeks):
+                for d in current_week.get("dishes", []):
+                    d["is_selected"] = d.get("index") in selected_dishes
+
             dishes_str = "\n".join([f"• *{t}*" for t in titles])
             result_text = (
                 f"🎉 *Gelukt! Maaltijdkeuze is opgeslagen!*\n\n"
@@ -711,7 +794,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             await notifier.send_message(result_text, chat_id=str(chat_id))
             await notifier.send_photo(checker.screenshot_path, caption="📸 Bevestigingsscherm van MarleenKookt", chat_id=str(chat_id))
-            user_state["selected"] = set()
         else:
             await notifier.send_message(f"❌ *Opslaan mislukt:* {msg}", chat_id=str(chat_id))
 

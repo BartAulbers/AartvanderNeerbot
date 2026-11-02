@@ -68,7 +68,7 @@ class TelegramNotifier:
             logger.error(f"Failed to send photo to Telegram: {e}")
             return False
 
-    def format_menu_text(self, week_data: Dict[str, Any]) -> str:
+    def format_menu_text(self, week_data: Dict[str, Any], selected_indices: Optional[set] = None) -> str:
         label = week_data.get("label", "Menu")
         dishes = week_data.get("dishes", [])
 
@@ -76,41 +76,54 @@ class TelegramNotifier:
 
         text = f"🍽️ *MarleenKookt Menu — {label}*\n\n"
 
-        # Check if there are already selected dishes on MarleenKookt
-        selected_dishes = [d for d in dishes if d.get("is_selected")]
-        if selected_dishes:
-            total_qty = sum(d.get("quantity", 1) for d in selected_dishes)
-            text += f"🥘 *Jullie huidige selectie ({total_qty} maaltijden):*\n"
-            for d in selected_dishes:
-                qty = d.get("quantity", 1)
-                qty_str = f"{qty}× " if qty > 1 else ""
-                text += f"• {qty_str}*{d.get('title')}*\n"
+        # Determine which dishes are selected
+        if selected_indices is not None:
+            chosen_dishes = [d for d in dishes if d.get("index") in selected_indices]
+        else:
+            chosen_dishes = [d for d in dishes if d.get("is_selected")]
+
+        if chosen_dishes:
+            total_count = len(chosen_dishes)
+            count_label = "maaltijd" if total_count == 1 else "maaltijden"
+            text += f"🥘 *Jullie huidige selectie ({total_count} {count_label}):*\n"
+            for d in chosen_dishes:
+                title_clean = d.get("title", "").replace("*", "").replace("_", " ").strip()
+                text += f"• *{title_clean}*\n"
             text += "\n━━━━━━━━━━━━━━━━━━━━\n*Alle beschikbare gerechten:*\n"
+            text += "_(Dikgedrukt met ✅ = geselecteerd)_\n\n"
+        else:
+            text += "*(Nog geen maaltijden geselecteerd voor deze week)*\n\n"
+            text += "━━━━━━━━━━━━━━━━━━━━\n*Alle beschikbare gerechten:*\n"
             text += "_(Dikgedrukt met ✅ = geselecteerd)_\n\n"
 
         for d in dishes:
             idx = d.get("index", 1)
             emoji = num_emojis[idx - 1] if idx <= len(num_emojis) else f"{idx}."
-            title = d.get("title", f"Gerecht {idx}")
-            is_sel = d.get("is_selected", False)
-            qty = d.get("quantity", 1)
+            raw_title = d.get("title", f"Gerecht {idx}")
+            title = raw_title.replace("*", "").replace("_", " ").strip()
+
+            if selected_indices is not None:
+                is_sel = idx in selected_indices
+            else:
+                is_sel = d.get("is_selected", False)
 
             # Selected dishes are BOLD with checkmark, unselected are plain text
             if is_sel:
-                qty_badge = f" `({qty}× gekozen)`" if qty > 1 else " `(gekozen)`"
-                title_line = f"✅ {emoji} *{title}*{qty_badge}"
+                title_line = f"✅ {emoji} *{title}*"
             else:
                 title_line = f"{emoji} {title}"
 
-            tags = " · ".join(d.get("tags", []))
+            raw_tags = d.get("tags", [])
+            safe_tags = [t.replace("*", "").replace("_", " ").strip() for t in raw_tags]
+            tags = " · ".join([t for t in safe_tags if t])
             tags_str = f"   _{tags}_\n" if tags else ""
             text += f"{title_line}\n{tags_str}"
 
         text += (
             "\n━━━━━━━━━━━━━━━━━━━━\n"
             "✍️ *Hoe te kiezen:*\n"
-            "Typ bijvoorbeeld: `/kies 1, 2, 4`\n"
-            "Of gebruik de cijferknoppen hieronder om direct gerechten te selecteren!"
+            "Tik op de cijferknoppen hieronder om gerechten aan of uit te vinken.\n"
+            "Klik daarna op *💾 Opslaan op MarleenKookt* om te bevestigen!"
         )
         return text
 
