@@ -122,7 +122,7 @@ class TelegramNotifier:
         text += (
             "\n━━━━━━━━━━━━━━━━━━━━\n"
             "✍️ *Hoe te kiezen:*\n"
-            "Tik op de cijferknoppen hieronder om gerechten aan of uit te vinken.\n"
+            "Tik op de knoppen van de gerechten hieronder om ze direct te selecteren.\n"
             "Klik daarna op *💾 Opslaan op MarleenKookt* om te bevestigen!"
         )
         return text

@@ -123,16 +123,8 @@ def get_reminder_settings_keyboard(current_day: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-BOLD_DIGITS = str.maketrans("0123456789", "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵")
-
-
-def to_bold_digits(num: int) -> str:
-    """Converts an integer to unicode mathematical bold digits (e.g. 1 -> 𝟭)."""
-    return str(num).translate(BOLD_DIGITS)
-
-
 def build_menu_keyboard(weeks: List[Dict], current_week_idx: int, selected_dishes: Set[int]) -> InlineKeyboardMarkup:
-    """Builds inline keyboard for week switching and dish selection."""
+    """Builds inline keyboard for week switching and dish selection (1 dish per button and row)."""
     buttons = []
 
     # Week tabs row
@@ -146,37 +138,32 @@ def build_menu_keyboard(weeks: List[Dict], current_week_idx: int, selected_dishe
     if week_row:
         buttons.append(week_row)
 
-    # Dish selection buttons for the current week (grid of 5 columns)
+    # Dish selection buttons: exactly 1 dish per button and row
     current_week = next((w for w in weeks if w["week_index"] == current_week_idx), weeks[0] if weeks else None)
     if current_week:
         dishes = current_week.get("dishes", [])
-        dish_rows = []
-        current_row = []
         for d in dishes:
             idx = d["index"]
+            raw_title = d.get("title", f"Gerecht {idx}")
+            clean_title = " ".join(raw_title.split())
             is_sel = idx in selected_dishes
-            # When selected: bold unicode number with checkmark, e.g. '✅ 𝟭'
-            # When unselected: plain bracketed number, e.g. '[1]'
-            btn_text = f"✅ {to_bold_digits(idx)}" if is_sel else f"[{idx}]"
-            current_row.append(InlineKeyboardButton(btn_text, callback_data=f"toggle_{current_week_idx}_{idx}"))
-            if len(current_row) == 5:
-                dish_rows.append(current_row)
-                current_row = []
-        if current_row:
-            dish_rows.append(current_row)
-        buttons.extend(dish_rows)
 
-    # Action row: Confirm button
+            # Truncate title if extremely long so it fits comfortably on mobile screens
+            max_len = 38
+            display_title = clean_title if len(clean_title) <= max_len else clean_title[:max_len - 1].rstrip() + "…"
+
+            btn_text = f"✅ {display_title}" if is_sel else f"⬜ {display_title}"
+            buttons.append([InlineKeyboardButton(btn_text, callback_data=f"toggle_{current_week_idx}_{idx}")])
+
+    # Action rows: Confirm button on its own full-width row
     sel_count = len(selected_dishes)
     save_text = f"💾 Opslaan op MarleenKookt ({sel_count} gekozen)" if sel_count > 0 else "💾 Kies gerechten hierboven"
+    buttons.append([InlineKeyboardButton(save_text, callback_data=f"save_{current_week_idx}")])
     buttons.append([
-        InlineKeyboardButton(save_text, callback_data=f"save_{current_week_idx}"),
-        InlineKeyboardButton("🔄 Herladen", callback_data=f"reload_menu_{current_week_idx}")
+        InlineKeyboardButton("🔄 Herladen", callback_data=f"reload_menu_{current_week_idx}"),
+        InlineKeyboardButton("🔙 Terug", callback_data="nav_marleen")
     ])
-    buttons.append([
-        InlineKeyboardButton("🔙 Terug naar MarleenKookt", callback_data="nav_marleen"),
-        InlineKeyboardButton("🏠 Hoofdmenu", callback_data="nav_main_menu")
-    ])
+    buttons.append([InlineKeyboardButton("🏠 Hoofdmenu", callback_data="nav_main_menu")])
 
     return InlineKeyboardMarkup(buttons)
 
