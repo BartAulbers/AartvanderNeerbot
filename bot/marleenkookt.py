@@ -8,6 +8,81 @@ from bot.config import MARLEENKOOKT_EMAIL, MARLEENKOOKT_PASSWORD, DATA_DIR
 
 logger = logging.getLogger(__name__)
 
+SPICY_PATTERNS = [
+    # Explicit spicy indicators (including light spicy)
+    r'\b(licht[- ]?)?pittig(e)?\b',
+    r'\b(extra\s+)?pittig(e)?\b',
+    r'\bspicy\b',
+    r'\barrab+iata\b',
+
+    # Specific hot peppers (excluding generic black/white pepper)
+    r'\b(rode|groene|chili|rawit|cayenne|spaanse)\s*peper(s|tje|tjes)?\b',
+    r'\bpepertje(s)?\b',
+    r'\bpeperoncino\b',
+    r'\bpeperoncini\b',
+
+    # Hot pepper varieties & chili derivatives
+    r'\bchili(s|es)?\b',
+    r'\bchilli\b',
+    r'\bbonenchili\b',
+    r'\bchilisaus\b',
+    r'\bchilivlokken\b',
+    r'\bchili\s*flakes\b',
+    r'\bchilipasta\b',
+    r'\bjalape[nñ]o(s)?\b',
+    r'\bchipotle(s)?\b',
+    r'\bhabanero(s)?\b',
+    r'\bmadame\s*jeanette\b',
+    r'\brawit(s)?\b',
+    r'\bcayenne\b',
+    r'\bcayennepeper\b',
+
+    # Hot sauces, condiments, pastes
+    r'\bpiri[- ]?piri\b',
+    r'\bperi[- ]?peri\b',
+    r'\bsambal(\s+\w+)?\b',
+    r'\bsriracha\b',
+    r'\bharissa\b',
+    r'\bgochujang\b',
+    r'\bwasabi\b',
+    r'\bkimchi\b',
+    r'\bpepesan\b',
+
+    # Distinctly hot curry styles
+    r'\b(rode|groene|red|green)\s+curry\b',
+    r'\b(madras|vindaloo)\b',
+    r'\bszechuan\b',
+]
+
+SPICY_REGEX = re.compile('|'.join(SPICY_PATTERNS), re.IGNORECASE)
+
+
+def is_dish_spicy(dish_or_title: Any) -> bool:
+    """
+    Detects whether a dish is spicy or contains spicy ingredients (for kid-friendliness).
+    Accepts either a dish Dict (with 'title', 'tags', 'description', etc.) or a title string.
+    """
+    if isinstance(dish_or_title, str):
+        return bool(SPICY_REGEX.search(dish_or_title))
+
+    if not isinstance(dish_or_title, dict):
+        return False
+
+    if dish_or_title.get("has_spicy_icon"):
+        return True
+
+    if dish_or_title.get("is_spicy") is not None:
+        return bool(dish_or_title.get("is_spicy"))
+
+    title = dish_or_title.get("title", "")
+    description = dish_or_title.get("description", "")
+    raw_text = dish_or_title.get("raw_text", "")
+    tags = dish_or_title.get("tags", [])
+
+    combined = " ".join([title, description, raw_text, " ".join(tags)])
+    return bool(SPICY_REGEX.search(combined))
+
+
 class MarleenChecker:
     def __init__(self):
         self.data_dir = DATA_DIR
@@ -223,16 +298,33 @@ class MarleenChecker:
                                 .filter(t => t.length > 0 && t !== "+" && t !== "−" && t !== "-" && t !== title && !/^[0-9]+$/.test(t));
                             const tags = Array.from(new Set(rawTags));
 
+                            // Extract description / subtitle and full card text
+                            const descEl = card.querySelector("p, [class*='description'], [class*='subtitle'], [class*='text-sm'], [class*='text-gray']");
+                            const description = descEl ? descEl.innerText.trim() : "";
+                            const rawText = card.innerText ? card.innerText.trim() : "";
+
+                            // Check for pepper or spicy SVGs/icons or classes
+                            const hasSpicyIcon = Boolean(
+                                card.querySelector("svg[class*='pepper'], svg[class*='chili'], svg[class*='spicy'], img[alt*='peper' i], img[alt*='pittig' i], [aria-label*='pittig' i]")
+                            );
+
                             results.push({
                                 index: i + 1,
                                 title: title,
-                                tags: tags.slice(0, 3),
+                                description: description,
+                                raw_text: rawText,
+                                has_spicy_icon: hasSpicyIcon,
+                                tags: tags.slice(0, 4),
                                 is_selected: hasMinus || quantity > 0,
                                 quantity: quantity
                             });
                         }
                         return results;
                     }''')
+
+                    # Enrich each dish with is_spicy boolean
+                    for d in dishes:
+                        d["is_spicy"] = is_dish_spicy(d)
 
                     weeks_data.append({
                         "week_index": w_idx,

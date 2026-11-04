@@ -26,11 +26,12 @@ from bot.config import (
     MORNING_REMINDER_TIME,
     EVENING_REMINDER_TIME
 )
-from bot.marleenkookt import MarleenChecker
+from bot.marleenkookt import MarleenChecker, is_dish_spicy
 from bot.telegram_client import TelegramNotifier
 from bot.scheduler import MarleenScheduler
 from bot.groceries import GroceryManager
 from bot.homeassistant import HomeAssistantClient
+from bot.afvalpas import AfvalpasClient
 
 # Configure logging
 logging.basicConfig(
@@ -42,7 +43,8 @@ logger = logging.getLogger(__name__)
 
 checker = MarleenChecker()
 notifier = TelegramNotifier()
-scheduler = MarleenScheduler(notifier=notifier, checker=checker)
+afvalpas = AfvalpasClient()
+scheduler = MarleenScheduler(notifier=notifier, checker=checker, afvalpas=afvalpas)
 groceries = GroceryManager()
 hass = HomeAssistantClient()
 
@@ -58,7 +60,7 @@ def get_persistent_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton("🛒 Boodschappen"), KeyboardButton("🍲 MarleenKookt")],
-            [KeyboardButton("💡 Home Assistant"), KeyboardButton("🏠 Hoofdmenu")]
+            [KeyboardButton("🗑️ Afvalpas"), KeyboardButton("🏠 Hoofdmenu")]
         ],
         resize_keyboard=True,
         is_persistent=True
@@ -73,7 +75,7 @@ def get_main_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("🛒 Boodschappenlijst", callback_data="nav_groceries")
         ],
         [
-            InlineKeyboardButton("💡 Home Assistant", callback_data="nav_hass"),
+            InlineKeyboardButton("🗑️ Afvalpas Saldo", callback_data="nav_afvalpas"),
             InlineKeyboardButton("⚙️ Systeem Status", callback_data="nav_status")
         ]
     ])
@@ -147,12 +149,14 @@ def build_menu_keyboard(weeks: List[Dict], current_week_idx: int, selected_dishe
             raw_title = d.get("title", f"Gerecht {idx}")
             clean_title = " ".join(raw_title.split())
             is_sel = idx in selected_dishes
+            is_spicy = bool(d.get("is_spicy") or is_dish_spicy(d))
+            spicy_str = " 🌶️" if is_spicy else ""
 
-            # Truncate title if extremely long so it fits comfortably on mobile screens
-            max_len = 38
+            # Truncate title if long so it fits comfortably on mobile screens (account for pepper emoji)
+            max_len = 34 if is_spicy else 38
             display_title = clean_title if len(clean_title) <= max_len else clean_title[:max_len - 1].rstrip() + "…"
 
-            btn_text = f"✅ {display_title}" if is_sel else f"⬜ {display_title}"
+            btn_text = f"✅ {display_title}{spicy_str}" if is_sel else f"⬜ {display_title}{spicy_str}"
             buttons.append([InlineKeyboardButton(btn_text, callback_data=f"toggle_{current_week_idx}_{idx}")])
 
     # Action rows: Confirm button on its own full-width row
@@ -204,6 +208,8 @@ async def text_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await boodschappen_command(update, context)
     elif "marleen" in text:
         await marleen_command(update, context)
+    elif "afvalpas" in text or "afval" in text or "saldo" in text or "pas" in text or "kliko" in text:
+        await afvalpas_command(update, context)
     elif "home assistant" in text or "homeassistant" in text or "hass" in text:
         await hass_command(update, context)
     elif "hoofdmenu" in text or text in ("menu", "start", "home"):
@@ -249,6 +255,15 @@ async def wis_boodschappen_command(update: Update, context: ContextTypes.DEFAULT
     removed = groceries.clear_checked()
     text, keyboard = groceries.get_view()
     await update.message.reply_text(f"🧹 {removed} afgevinkte artikelen verwijderd van de lijst.", reply_markup=keyboard)
+
+
+# --- AFVALPAS COMMANDS ---
+
+async def afvalpas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Opens Afvalpas dashboard with live balance and top-up option."""
+    status_msg = await update.message.reply_text("🔄 _Saldo ophalen bij Kliko..._", parse_mode="Markdown")
+    text, keyboard = await afvalpas.get_dashboard_view()
+    await status_msg.edit_text(text, reply_markup=keyboard, parse_mode="Markdown")
 
 
 # --- HOME ASSISTANT COMMANDS ---
@@ -365,7 +380,7 @@ async def kies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if active_selections[chat_id].get("week_index") == week_idx:
                 active_selections[chat_id]["selected"] = set(numbers)
 
-        dishes_str = "\n".join([f"• *{t}*" for t in titles])
+        dishes_str = "\n".join([f"• *{t}*{' 🌶️' if is_dish_spicy(t) else ''}" for t in titles])
         text = (
             f"🎉 *Gelukt! Maaltijden zijn opgeslagen bij MarleenKookt!*\n\n"
             f"Gekozen gerechten:\n{dishes_str}\n\n"
@@ -432,6 +447,19 @@ async def chatid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Combines all notification previews into one single test flow."""
     target_id = str(update.effective_chat.id)
+    args = context.args or []
+    if args and args[0].lower() in ("afval", "pas", "saldo"):
+        await update.message.reply_text("🧪 *Test Afvalpas waarschuwingsbericht...*", parse_mode="Markdown")
+        await notifier.send_afvalpas_low_balance_alert(
+            balance_str="2 tikken",
+            balance_val=2.0,
+            min_tikken=afvalpas.min_tikken,
+            card_number=afvalpas.card_number or "12345678",
+            municipality=afvalpas.municipality,
+            chat_id=target_id
+        )
+        return
+
     sample_info = {
         "date": "zondag 1 november",
         "details": "7 maaltijden beschikbaar · 19:00-20:00",
@@ -444,6 +472,15 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await notifier.send_already_selected_confirmation(chat_id=target_id, info=sample_info)
     await asyncio.sleep(1)
     await notifier.send_evening_escalation(chat_id=target_id, info=sample_info)
+    await asyncio.sleep(1)
+    await notifier.send_afvalpas_low_balance_alert(
+        balance_str="2 tikken",
+        balance_val=2.0,
+        min_tikken=afvalpas.min_tikken,
+        card_number=afvalpas.card_number or "12345678",
+        municipality=afvalpas.municipality,
+        chat_id=target_id
+    )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -456,6 +493,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/help` — Toon dit overzicht met alle functies\n"
         "• `/chatid` — Toon het Chat ID van deze groep/chat\n"
         "• `/test` — Test alle herinneringsberichten (preview)\n\n"
+        "🗑️ *Afvalpas (Mijn Kliko):*\n"
+        "• `/afvalpas` of `/saldo` — Bekijk het actuele saldo en aantal tikken op de afvalpas\n"
+        "• `/pas` — Snelle weergave van saldo en directe opwaardeerknop\n\n"
         "🍲 *MarleenKookt:*\n"
         "• `/marleen` — Open het MarleenKookt dashboard\n"
         "• `/maaltijden` — Bekijk het menu van de komende weken\n"
@@ -467,10 +507,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/boodschappen` of `/lijst` — Bekijk de interactieve boodschappenlijst met afvink-knoppen\n"
         "• `/koop <items>` — Voeg artikelen toe (bijv. `/koop melk, eieren, koffie`)\n"
         "• `/wis` — Verwijder alle afgevinkte artikelen van de lijst\n\n"
-        "💡 *Home Assistant:*\n"
-        "• `/hass` of `/ha` — Open het Home Assistant bedieningspaneel\n"
-        "• `/lichten` — Bekijk en schakel lampen aan/uit\n"
-        "• `/schakelaars` — Bekijk en schakel apparaten/schakelaars aan/uit\n\n"
         "💡 _Tip: Je kunt ook altijd de vaste menuknoppen onderin je scherm gebruiken!_"
     )
     await update.message.reply_text(help_text, parse_mode="Markdown")
@@ -514,18 +550,29 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
         return
 
+    if data == "nav_afvalpas":
+        text, keyboard = await afvalpas.get_dashboard_view()
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
+        return
+
     if data == "nav_hass":
         text, keyboard = await hass.get_dashboard_view()
         await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
         return
 
     if data == "nav_status":
+        if afvalpas.is_configured():
+            afval_ok, _, afval_str, _ = await afvalpas.get_balance()
+            afval_status = f"🟢 Actief ({afval_str})" if afval_ok else "⚠️ Verbindingsfout"
+        else:
+            afval_status = "⚪ Niet geconfigureerd"
+
         ha_ok, ha_status = await hass.check_connection() if hass.is_configured() else (False, "Niet geconfigureerd")
         text = (
             "⚙️ *Systeem Status*\n\n"
             f"🤖 *Bot:* Online en actief\n"
             f"🍲 *MarleenKookt:* Inloggegevens aanwezig\n"
-            f"💡 *Home Assistant:* {'🟢 ' + ha_status if ha_ok else '⚪ ' + ha_status}\n"
+            f"🗑️ *Afvalpas:* {afval_status}\n"
             f"🛒 *Boodschappenlijst:* {len(groceries._load())} items opgeslagen\n\n"
             f"📌 *Chat ID:* `{chat_id}`\n"
             f"👤 *Jouw User ID:* `{user.id}`"
@@ -558,6 +605,19 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "groceries_prompt_add":
         await query.answer("Tip: Typ direct in de chat: /koop melk, eieren, kaas", show_alert=True)
+        return
+
+    # --- AFVALPAS ACTIONS ---
+    if data == "afvalpas_refresh":
+        await query.answer("🔄 Saldo verversen...")
+        text, keyboard = await afvalpas.get_dashboard_view()
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
+        return
+
+    if data == "afvalpas_mutations":
+        await query.answer("📜 Mutaties ophalen...")
+        text, keyboard = await afvalpas.get_mutations_view()
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
         return
 
     # --- HOME ASSISTANT ACTIONS ---
@@ -772,7 +832,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 for d in current_week.get("dishes", []):
                     d["is_selected"] = d.get("index") in selected_dishes
 
-            dishes_str = "\n".join([f"• *{t}*" for t in titles])
+            dishes_str = "\n".join([f"• *{t}*{' 🌶️' if is_dish_spicy(t) else ''}" for t in titles])
             result_text = (
                 f"🎉 *Gelukt! Maaltijdkeuze is opgeslagen!*\n\n"
                 f"📅 *{week_label}*\n"
@@ -794,11 +854,11 @@ async def post_init(application: Application):
     try:
         await application.bot.set_my_commands([
             BotCommand("start", "🏠 Hoofdmenu"),
-            BotCommand("help", "ℹ️ Alle functies en uitleg"),
+            BotCommand("afvalpas", "🗑️ Afvalpas Saldo"),
             BotCommand("boodschappen", "🛒 Boodschappenlijst"),
             BotCommand("marleen", "🍲 MarleenKookt Menu"),
-            BotCommand("hass", "💡 Home Assistant"),
-            BotCommand("status", "🔍 Status controleren")
+            BotCommand("status", "🔍 Status controleren"),
+            BotCommand("help", "ℹ️ Alle functies en uitleg")
         ])
         logger.info("Bot commands menu registered successfully.")
     except Exception as e:
@@ -837,7 +897,12 @@ async def main():
     application.add_handler(CommandHandler("add", koop_command))
     application.add_handler(CommandHandler("wis", wis_boodschappen_command))
 
-    # Home Assistant
+    # Afvalpas (Mijn Kliko)
+    application.add_handler(CommandHandler("afvalpas", afvalpas_command))
+    application.add_handler(CommandHandler("saldo", afvalpas_command))
+    application.add_handler(CommandHandler("pas", afvalpas_command))
+
+    # Home Assistant (legacy / optioneel)
     application.add_handler(CommandHandler("hass", hass_command))
     application.add_handler(CommandHandler("ha", hass_command))
     application.add_handler(CommandHandler("lichten", lichten_command))

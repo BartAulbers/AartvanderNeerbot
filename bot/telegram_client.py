@@ -4,6 +4,7 @@ from typing import Optional, Dict, Any, List
 from telegram import Bot, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.constants import ParseMode
 from bot.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+from bot.marleenkookt import is_dish_spicy
 
 logger = logging.getLogger(__name__)
 
@@ -88,19 +89,22 @@ class TelegramNotifier:
             text += f"🥘 *Jullie huidige selectie ({total_count} {count_label}):*\n"
             for d in chosen_dishes:
                 title_clean = d.get("title", "").replace("*", "").replace("_", " ").strip()
-                text += f"• *{title_clean}*\n"
+                spicy_badge = " 🌶️" if (d.get("is_spicy") or is_dish_spicy(d)) else ""
+                text += f"• *{title_clean}*{spicy_badge}\n"
             text += "\n━━━━━━━━━━━━━━━━━━━━\n*Alle beschikbare gerechten:*\n"
-            text += "_(Dikgedrukt met ✅ = geselecteerd)_\n\n"
+            text += "_(Dikgedrukt met ✅ = geselecteerd · 🌶️ = pittig/bevat peper)_\n\n"
         else:
             text += "*(Nog geen maaltijden geselecteerd voor deze week)*\n\n"
             text += "━━━━━━━━━━━━━━━━━━━━\n*Alle beschikbare gerechten:*\n"
-            text += "_(Dikgedrukt met ✅ = geselecteerd)_\n\n"
+            text += "_(Dikgedrukt met ✅ = geselecteerd · 🌶️ = pittig/bevat peper)_\n\n"
 
         for d in dishes:
             idx = d.get("index", 1)
             emoji = num_emojis[idx - 1] if idx <= len(num_emojis) else f"{idx}."
             raw_title = d.get("title", f"Gerecht {idx}")
             title = raw_title.replace("*", "").replace("_", " ").strip()
+            dish_is_spicy = bool(d.get("is_spicy") or is_dish_spicy(d))
+            spicy_badge = " 🌶️" if dish_is_spicy else ""
 
             if selected_indices is not None:
                 is_sel = idx in selected_indices
@@ -109,12 +113,14 @@ class TelegramNotifier:
 
             # Selected dishes are BOLD with checkmark, unselected are plain text
             if is_sel:
-                title_line = f"✅ {emoji} *{title}*"
+                title_line = f"✅ {emoji} *{title}*{spicy_badge}"
             else:
-                title_line = f"{emoji} {title}"
+                title_line = f"{emoji} {title}{spicy_badge}"
 
             raw_tags = d.get("tags", [])
             safe_tags = [t.replace("*", "").replace("_", " ").strip() for t in raw_tags]
+            if dish_is_spicy and not any("pittig" in t.lower() for t in safe_tags):
+                safe_tags.append("Pittig 🌶️")
             tags = " · ".join([t for t in safe_tags if t])
             tags_str = f"   _{tags}_\n" if tags else ""
             text += f"{title_line}\n{tags_str}"
@@ -171,5 +177,43 @@ class TelegramNotifier:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("📋 Bekijk menu & kies nu", callback_data="show_menu_0")],
             [InlineKeyboardButton("🌐 Naar MarleenKookt site", url=link_url)]
+        ])
+        return await self.send_message(msg, chat_id, reply_markup=keyboard)
+
+    async def send_afvalpas_low_balance_alert(
+        self,
+        balance_str: str,
+        balance_val: float,
+        min_tikken: int,
+        card_number: str,
+        municipality: str = "ouderamstel",
+        chat_id: Optional[str] = None
+    ) -> bool:
+        masked_card = f"•••• {card_number[-4:]}" if len(card_number) >= 4 else card_number
+        link_url = f"https://mykliko.klikocontainermanager.com/?{municipality}#balance"
+
+        if balance_val <= 0:
+            urgency_icon = "🚨"
+            headline = "*PAS IS LEEG (0 TIKKEN)!*"
+            body_warning = "De ondergrondse container zal *niet* meer openen totdat de pas is opgewaardeerd."
+        else:
+            urgency_icon = "⚠️"
+            headline = f"*Minder dan {min_tikken} tikken over!*"
+            body_warning = f"Er staan op dit moment nog maar *{balance_str}* op de afvalpas."
+
+        msg = (
+            f"🗑️ {urgency_icon} *Afvalpas Saldo Waarschuwing*\n\n"
+            f"{headline}\n"
+            f"{body_warning}\n\n"
+            f"💳 *Pasnummer:* `{masked_card}`\n"
+            f"🏛️ *Gemeente:* Ouder-Amstel\n"
+            f"⚙️ *Ingestelde drempel:* {min_tikken} tikken\n\n"
+            "Waardeer de pas tijdig op via Mijn Kliko om te voorkomen dat je voor een gesloten container komt te staan!\n\n"
+            "👉 *Tik hieronder om direct via iDeal op te waarderen:*"
+        )
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("💳 Direct Opwaarderen (Kliko)", url=link_url)],
+            [InlineKeyboardButton("🗑️ Bekijk Afvalpas in Bot", callback_data="nav_afvalpas")]
         ])
         return await self.send_message(msg, chat_id, reply_markup=keyboard)
