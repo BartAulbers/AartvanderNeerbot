@@ -29,7 +29,6 @@ from bot.config import (
 from bot.marleenkookt import MarleenChecker, is_dish_spicy
 from bot.telegram_client import TelegramNotifier
 from bot.scheduler import MarleenScheduler
-from bot.groceries import GroceryManager
 from bot.homeassistant import HomeAssistantClient
 from bot.afvalpas import AfvalpasClient
 
@@ -45,7 +44,6 @@ checker = MarleenChecker()
 notifier = TelegramNotifier()
 afvalpas = AfvalpasClient()
 scheduler = MarleenScheduler(notifier=notifier, checker=checker, afvalpas=afvalpas)
-groceries = GroceryManager()
 hass = HomeAssistantClient()
 
 # Cache for scraped menus: {"data": {...}}
@@ -59,8 +57,8 @@ def get_persistent_reply_keyboard() -> ReplyKeyboardMarkup:
     """Bottom persistent menu buttons always visible to the user."""
     return ReplyKeyboardMarkup(
         [
-            [KeyboardButton("🛒 Boodschappen"), KeyboardButton("🍲 MarleenKookt")],
-            [KeyboardButton("🗑️ Afvalpas"), KeyboardButton("🏠 Hoofdmenu")]
+            [KeyboardButton("🍲 MarleenKookt"), KeyboardButton("🗑️ Afvalpas")],
+            [KeyboardButton("🏠 Hoofdmenu")]
         ],
         resize_keyboard=True,
         is_persistent=True
@@ -72,10 +70,9 @@ def get_main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🍲 MarleenKookt", callback_data="nav_marleen"),
-            InlineKeyboardButton("🛒 Boodschappenlijst", callback_data="nav_groceries")
+            InlineKeyboardButton("🗑️ Afvalpas Saldo", callback_data="nav_afvalpas")
         ],
         [
-            InlineKeyboardButton("🗑️ Afvalpas Saldo", callback_data="nav_afvalpas"),
             InlineKeyboardButton("⚙️ Systeem Status", callback_data="nav_status")
         ]
     ])
@@ -204,9 +201,7 @@ async def text_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     """Handles taps on the bottom persistent reply keyboard buttons."""
     text = (update.message.text or "").strip().lower()
 
-    if "boodschappen" in text:
-        await boodschappen_command(update, context)
-    elif "marleen" in text:
+    if "marleen" in text:
         await marleen_command(update, context)
     elif "afvalpas" in text or "afval" in text or "saldo" in text or "pas" in text or "kliko" in text:
         await afvalpas_command(update, context)
@@ -214,47 +209,6 @@ async def text_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await hass_command(update, context)
     elif "hoofdmenu" in text or text in ("menu", "start", "home"):
         await start_command(update, context)
-
-
-# --- BOODSCHAPPEN COMMANDS ---
-
-async def boodschappen_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Shows the shopping list."""
-    text, keyboard = groceries.get_view()
-    await update.message.reply_text(text, reply_markup=keyboard, parse_mode="Markdown")
-
-
-async def koop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Adds items to the grocery list: /koop melk, eieren, koffie."""
-    raw_args = " ".join(context.args).strip()
-    if not raw_args:
-        await update.message.reply_text(
-            "💡 *Gebruik van /koop:*\n"
-            "Typ de artikelen gescheiden door komma's:\n"
-            "👉 `/koop melk, eieren, koffiebonen, appels`",
-            parse_mode="Markdown"
-        )
-        return
-
-    user = update.effective_user
-    added = groceries.add_items(raw_args, added_by=user.first_name)
-    if added:
-        items_str = "\n".join([f"• {it}" for it in added])
-        text, keyboard = groceries.get_view()
-        await update.message.reply_text(
-            f"🛒 *Toegevoegd aan de boodschappenlijst:*\n{items_str}",
-            reply_markup=keyboard,
-            parse_mode="Markdown"
-        )
-    else:
-        await update.message.reply_text("Geen nieuwe items toegevoegd (stonden mogelijk al op de lijst).")
-
-
-async def wis_boodschappen_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Clears checked items from the grocery list."""
-    removed = groceries.clear_checked()
-    text, keyboard = groceries.get_view()
-    await update.message.reply_text(f"🧹 {removed} afgevinkte artikelen verwijderd van de lijst.", reply_markup=keyboard)
 
 
 # --- AFVALPAS COMMANDS ---
@@ -405,6 +359,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     date_info = f"\n📅 *Levering:* {info['date']} ({info.get('details', '')})" if info and info.get('date') else ""
 
     if is_selected is True:
+        if info and info.get("date"):
+            scheduler.record_confirmed_delivery(info)
         text = f"✅ *Status: Gekozen!*\n\n{reason}{date_info}\n\n_Wil je iets aanpassen? Typ /maaltijden._"
     elif is_selected is False:
         text = (
@@ -503,10 +459,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `/status` — Controleer live of de maaltijden voor de eerstvolgende box al gekozen zijn\n"
         "• `/remind` — Stuur handmatig direct de herinnering naar deze chat\n"
         "• `/screenshot` — Bekijk de meest recente schermafbeelding van de site\n\n"
-        "🛒 *Boodschappenlijst:*\n"
-        "• `/boodschappen` of `/lijst` — Bekijk de interactieve boodschappenlijst met afvink-knoppen\n"
-        "• `/koop <items>` — Voeg artikelen toe (bijv. `/koop melk, eieren, koffie`)\n"
-        "• `/wis` — Verwijder alle afgevinkte artikelen van de lijst\n\n"
         "💡 _Tip: Je kunt ook altijd de vaste menuknoppen onderin je scherm gebruiken!_"
     )
     await update.message.reply_text(help_text, parse_mode="Markdown")
@@ -545,11 +497,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, reply_markup=get_marleen_menu_keyboard(), parse_mode="Markdown")
         return
 
-    if data == "nav_groceries":
-        text, keyboard = groceries.get_view()
-        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
-        return
-
     if data == "nav_afvalpas":
         text, keyboard = await afvalpas.get_dashboard_view()
         await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
@@ -572,8 +519,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "⚙️ *Systeem Status*\n\n"
             f"🤖 *Bot:* Online en actief\n"
             f"🍲 *MarleenKookt:* Inloggegevens aanwezig\n"
-            f"🗑️ *Afvalpas:* {afval_status}\n"
-            f"🛒 *Boodschappenlijst:* {len(groceries._load())} items opgeslagen\n\n"
+            f"🗑️ *Afvalpas:* {afval_status}\n\n"
             f"📌 *Chat ID:* `{chat_id}`\n"
             f"👤 *Jouw User ID:* `{user.id}`"
         )
@@ -581,30 +527,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🏠 Hoofdmenu", callback_data="nav_main_menu")]
         ])
         await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
-        return
-
-    # --- GROCERIES ACTIONS ---
-    if data.startswith("groc_toggle_"):
-        item_id = int(data.split("_")[-1])
-        groceries.toggle_item(item_id)
-        text, keyboard = groceries.get_view()
-        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
-        return
-
-    if data == "groc_clear_checked":
-        groceries.clear_checked()
-        text, keyboard = groceries.get_view()
-        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
-        return
-
-    if data == "groc_clear_all":
-        groceries.clear_all()
-        text, keyboard = groceries.get_view()
-        await query.edit_message_text(text, reply_markup=keyboard, parse_mode="Markdown")
-        return
-
-    if data == "groceries_prompt_add":
-        await query.answer("Tip: Typ direct in de chat: /koop melk, eieren, kaas", show_alert=True)
         return
 
     # --- AFVALPAS ACTIONS ---
@@ -654,6 +576,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_selected, reason, info = await checker.check_meals_selected()
         date_info = f"\n📅 *Levering:* {info['date']} ({info.get('details', '')})" if info and info.get('date') else ""
         if is_selected is True:
+            if info and info.get("date"):
+                scheduler.record_confirmed_delivery(info)
             text = f"✅ *Status: Gekozen!*\n\n{reason}{date_info}"
         elif is_selected is False:
             text = f"⚠️ *Status: Nog NIET gekozen!*\n\n{reason}{date_info}"
@@ -855,7 +779,6 @@ async def post_init(application: Application):
         await application.bot.set_my_commands([
             BotCommand("start", "🏠 Hoofdmenu"),
             BotCommand("afvalpas", "🗑️ Afvalpas Saldo"),
-            BotCommand("boodschappen", "🛒 Boodschappenlijst"),
             BotCommand("marleen", "🍲 MarleenKookt Menu"),
             BotCommand("status", "🔍 Status controleren"),
             BotCommand("help", "ℹ️ Alle functies en uitleg")
@@ -889,13 +812,6 @@ async def main():
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("chatid", chatid_command))
     application.add_handler(CommandHandler("test", test_command))
-
-    # Boodschappen
-    application.add_handler(CommandHandler("boodschappen", boodschappen_command))
-    application.add_handler(CommandHandler("lijst", boodschappen_command))
-    application.add_handler(CommandHandler("koop", koop_command))
-    application.add_handler(CommandHandler("add", koop_command))
-    application.add_handler(CommandHandler("wis", wis_boodschappen_command))
 
     # Afvalpas (Mijn Kliko)
     application.add_handler(CommandHandler("afvalpas", afvalpas_command))

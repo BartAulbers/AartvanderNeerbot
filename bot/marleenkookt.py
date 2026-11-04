@@ -92,10 +92,12 @@ class MarleenChecker:
 
     async def _login_and_navigate(self, page, target_url: str = "https://app.marleenkookt.nl/bestellen"):
         """Helper to ensure logged in state and navigate to target URL."""
-        await page.goto("https://app.marleenkookt.nl/login", wait_until="domcontentloaded", timeout=25000)
+        # Try navigating directly to target URL first (uses existing session if available)
+        logger.info(f"Navigating to {target_url}...")
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
         await page.wait_for_timeout(2000)
 
-        # Handle cookie banner
+        # Handle cookie banner if visible
         try:
             cookie_btn = page.locator("#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll, button:has-text('Sta Cookies toe')")
             if await cookie_btn.count() > 0 and await cookie_btn.first.is_visible():
@@ -104,22 +106,42 @@ class MarleenChecker:
         except Exception:
             pass
 
+        # Check if redirected to login page or login form is present
         email_input = page.locator("input#email, input[type='email']")
-        if await email_input.count() > 0 and await email_input.first.is_visible():
+        is_login = ("/login" in page.url) or (await email_input.count() > 0 and await email_input.first.is_visible())
+
+        if is_login:
+            if not MARLEENKOOKT_EMAIL or not MARLEENKOOKT_PASSWORD:
+                logger.warning("MarleenKookt login required but credentials not configured.")
+                return
+
             logger.info("Logging into MarleenKookt...")
-            await email_input.first.fill(MARLEENKOOKT_EMAIL)
+            if await email_input.count() > 0 and await email_input.first.is_visible():
+                await email_input.first.fill(MARLEENKOOKT_EMAIL)
             pw_input = page.locator("input#password, input[type='password']")
             if await pw_input.count() > 0:
                 await pw_input.first.fill(MARLEENKOOKT_PASSWORD)
             submit_btn = page.locator("button[type='submit'], button:has-text('Inloggen')")
             if await submit_btn.count() > 0:
                 await submit_btn.first.click()
-                await page.wait_for_timeout(4000)
+                try:
+                    await page.wait_for_url(lambda u: "/login" not in u, timeout=12000)
+                except Exception:
+                    await page.wait_for_timeout(4000)
 
-        # Navigate to target if needed
-        if target_url not in page.url:
+            # Persist session state for fast future checks
+            try:
+                await page.context.storage_state(path=self.storage_state_path)
+            except Exception as e:
+                logger.debug(f"Could not save storage state: {e}")
+
+        # Ensure we are on the exact requested target URL
+        current_clean = page.url.split("?")[0].rstrip("/")
+        target_clean = target_url.split("?")[0].rstrip("/")
+        if current_clean != target_clean:
+            logger.info(f"Navigating to target: {target_url} (currently on {page.url})")
             await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(2500)
 
     async def check_meals_selected(self) -> Tuple[Optional[bool], str, Optional[Dict[str, Any]]]:
         """
@@ -158,23 +180,26 @@ class MarleenChecker:
                     const results = [];
                     const dayRegex = /(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag)\\s+\\d+/i;
                     
-                    // Look in sections or main containers
-                    const elements = Array.from(document.querySelectorAll("button, a, div.relative"));
+                    // Look in cards, links, buttons, and sections
+                    const elements = Array.from(document.querySelectorAll("button, a, div.relative, [class*='card'], article, section"));
                     
                     for (const el of elements) {
                         const text = el.innerText ? el.innerText.trim() : "";
                         const lines = text.split("\\n").map(l => l.trim()).filter(l => l.length > 0);
-                        if (lines.length >= 2 && dayRegex.test(lines[0])) {
-                            // Check if already captured same date to avoid nested duplicates
-                            const date = lines[0];
-                            if (!results.some(r => r.date === date)) {
-                                const href = el.getAttribute("href") || (el.querySelector("a") ? el.querySelector("a").getAttribute("href") : null);
-                                results.push({
-                                    date: date,
-                                    details: lines.slice(1).join(" · "),
-                                    rawText: text,
-                                    href: href
-                                });
+                        if (lines.length >= 2) {
+                            const dateIndex = lines.findIndex(l => dayRegex.test(l));
+                            if (dateIndex !== -1 && dateIndex <= 2) {
+                                const date = lines[dateIndex];
+                                if (!results.some(r => r.date === date)) {
+                                    const href = el.getAttribute("href") || (el.querySelector("a") ? el.querySelector("a").getAttribute("href") : null);
+                                    const detailsLines = lines.filter((_, idx) => idx !== dateIndex);
+                                    results.push({
+                                        date: date,
+                                        details: detailsLines.join(" · "),
+                                        rawText: text,
+                                        href: href
+                                    });
+                                }
                             }
                         }
                     }
@@ -182,13 +207,8 @@ class MarleenChecker:
                 }''')
 
                 if not deliveries:
-                    # Fallback check on full page text
-                    body_text = (await page.inner_text("body")).lower()
-                    if "nog kiezen" in body_text:
-                        return False, "Nog maaltijden te kiezen gevonden op het dashboard.", None
-                    if "gekozen" in body_text:
-                        return True, "Maaltijden lijken al gekozen te zijn.", None
-                    return None, "Geen leveringen gevonden op het dashboard.", None
+                    logger.warning("No delivery cards detected via DOM on dashboard.")
+                    return None, "Geen leveringen kunnen detecteren op het dashboard.", None
 
                 # Find the first upcoming box that has not been delivered yet
                 # Filter out boxes that are already past/delivered ('Bezorgd')

@@ -1,6 +1,9 @@
+import asyncio
+from datetime import datetime
 import json
 import logging
 import os
+from typing import Optional, Any, Dict
 import pytz
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -8,11 +11,13 @@ from bot.config import (
     REMINDER_DAY,
     MORNING_REMINDER_TIME,
     EVENING_REMINDER_TIME,
+    AFVALPAS_CHECK_TIME,
     TIMEZONE,
     DATA_DIR
 )
 from bot.marleenkookt import MarleenChecker
 from bot.telegram_client import TelegramNotifier
+from bot.afvalpas import AfvalpasClient
 
 logger = logging.getLogger(__name__)
 
@@ -26,30 +31,35 @@ DAY_NAMES = {
     "sun": "Zondag"
 }
 
+
 class MarleenScheduler:
-    def __init__(self, notifier: TelegramNotifier, checker: MarleenChecker):
+    def __init__(
+        self,
+        notifier: TelegramNotifier,
+        checker: MarleenChecker,
+        afvalpas: Optional[AfvalpasClient] = None
+    ):
         self.notifier = notifier
         self.checker = checker
+        self.afvalpas = afvalpas
         self.scheduler = AsyncIOScheduler(timezone=pytz.timezone(TIMEZONE))
         self.meals_confirmed_today = False
         self.settings_file = os.path.join(DATA_DIR, "settings.json")
         self.reminder_day = self._load_reminder_day()
 
-    def _load_reminder_day(self) -> str:
-        """Loads saved reminder day from settings.json or defaults to config."""
+    def _get_setting(self, key: str, default: Any = None) -> Any:
+        """Retrieves a persistent setting from settings.json."""
         if os.path.exists(self.settings_file):
             try:
                 with open(self.settings_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    day = data.get("reminder_day")
-                    if day and day.lower()[:3] in DAY_NAMES:
-                        return day.lower()[:3]
+                    return data.get(key, default)
             except Exception as e:
-                logger.error(f"Error loading settings.json: {e}")
-        return REMINDER_DAY.lower()[:3]
+                logger.error(f"Error reading setting {key} from settings.json: {e}")
+        return default
 
-    def _save_reminder_day(self, day: str):
-        """Saves reminder day to settings.json so it persists across container restarts."""
+    def _save_setting(self, key: str, value: Any):
+        """Persists a key-value pair to settings.json."""
         try:
             os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
             data = {}
@@ -59,11 +69,22 @@ class MarleenScheduler:
                         data = json.load(f)
                 except Exception:
                     data = {}
-            data["reminder_day"] = day
+            data[key] = value
             with open(self.settings_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
         except Exception as e:
-            logger.error(f"Error saving settings.json: {e}")
+            logger.error(f"Error saving setting {key} to settings.json: {e}")
+
+    def _load_reminder_day(self) -> str:
+        """Loads saved reminder day from settings.json or defaults to config."""
+        day = self._get_setting("reminder_day")
+        if day and day.lower()[:3] in DAY_NAMES:
+            return day.lower()[:3]
+        return REMINDER_DAY.lower()[:3]
+
+    def _save_reminder_day(self, day: str):
+        """Saves reminder day to settings.json so it persists across container restarts."""
+        self._save_setting("reminder_day", day)
 
     def get_reminder_day(self) -> str:
         return self.reminder_day
@@ -75,33 +96,123 @@ class MarleenScheduler:
         parts = time_str.split(":")
         return int(parts[0]), int(parts[1])
 
+    def record_confirmed_delivery(self, info: Dict[str, Any]):
+        """Persists confirmed delivery details to settings.json to prevent false escalation alarms."""
+        if not info or not info.get("date"):
+            return
+        today_str = datetime.now(pytz.timezone(TIMEZONE)).strftime("%Y-%m-%d")
+        data = {
+            "date": info.get("date"),
+            "details": info.get("details", ""),
+            "confirmed_date": today_str,
+            "timestamp": datetime.now(pytz.timezone(TIMEZONE)).isoformat()
+        }
+        self._save_setting("last_confirmed_delivery", data)
+        logger.info(f"Recorded confirmed delivery in settings: {data}")
+
     async def morning_job(self):
         logger.info("Executing scheduled Morning Job...")
-        self.meals_confirmed_today = False
-
         is_selected, reason, info = await self.checker.check_meals_selected()
         logger.info(f"Morning check result: is_selected={is_selected}, reason={reason}")
 
         if is_selected is True:
             self.meals_confirmed_today = True
+            if info and info.get("date"):
+                self.record_confirmed_delivery(info)
             await self.notifier.send_already_selected_confirmation(info=info)
+        elif is_selected is False:
+            if info and info.get("date"):
+                await self.notifier.send_morning_reminder(info=info)
+            else:
+                logger.warning("Morning check returned False but info has no date; skipping reminder.")
         else:
-            await self.notifier.send_morning_reminder(info=info)
+            logger.warning(f"Morning check inconclusive or failed ({reason}), skipping reminder to avoid false alarm.")
 
     async def evening_job(self):
         logger.info("Executing scheduled Evening Job...")
         is_selected, reason, info = await self.checker.check_meals_selected()
         logger.info(f"Evening check result: is_selected={is_selected}, reason={reason}")
 
+        # If inconclusive on first try, retry once after 15 seconds
+        if is_selected is None:
+            logger.info("First evening check inconclusive, retrying in 15 seconds...")
+            await asyncio.sleep(15)
+            is_selected, reason, info = await self.checker.check_meals_selected()
+            logger.info(f"Retry evening check result: is_selected={is_selected}, reason={reason}")
+
         if is_selected is True:
             logger.info("Meals are already chosen, skipping evening escalation.")
+            if info and info.get("date"):
+                self.record_confirmed_delivery(info)
             return
 
-        # Not chosen yet: send urgent escalation
-        await self.notifier.send_evening_escalation(info=info)
+        if is_selected is None:
+            logger.warning(f"Evening check failed or inconclusive ({reason}), skipping escalation to avoid false alarm.")
+            return
+
+        # is_selected is False: verify that this date was not already confirmed today
+        if info and info.get("date"):
+            last_confirmed = self._get_setting("last_confirmed_delivery")
+            if last_confirmed and last_confirmed.get("date") == info.get("date"):
+                today_str = datetime.now(pytz.timezone(TIMEZONE)).strftime("%Y-%m-%d")
+                if last_confirmed.get("confirmed_date") == today_str:
+                    logger.info(f"Delivery {info['date']} was already confirmed today, skipping evening escalation.")
+                    return
+
+            # Valid unconfirmed delivery: send urgent escalation
+            await self.notifier.send_evening_escalation(info=info)
+        else:
+            logger.warning("No valid delivery date found in info; skipping evening escalation.")
+
+    async def afvalpas_check_job(self):
+        """
+        Scheduled check to verify if the waste card balance is below the minimum threshold.
+        Sends a warning notification to Telegram if balance < 3 tikken.
+        """
+        if not self.afvalpas or not self.afvalpas.is_configured():
+            logger.info("Afvalpas not configured, skipping balance check.")
+            return
+
+        logger.info("Executing scheduled Afvalpas balance check...")
+        success, balance, balance_str, err = await self.afvalpas.get_balance(force_refresh=True)
+
+        if not success or balance is None:
+            logger.warning(f"Could not retrieve Afvalpas balance during scheduled check: {err}")
+            return
+
+        logger.info(f"Afvalpas balance: {balance} tikken (threshold: {self.afvalpas.min_tikken})")
+
+        if balance < self.afvalpas.min_tikken:
+            # Check if an alert was already sent today for this balance level to prevent spam
+            today_str = datetime.now(pytz.timezone(TIMEZONE)).strftime("%Y-%m-%d")
+            last_alert_date = self._get_setting("last_afvalpas_alert_date")
+            last_alert_balance = self._get_setting("last_afvalpas_alert_balance")
+
+            should_alert = False
+            if last_alert_date != today_str:
+                should_alert = True
+            elif last_alert_balance is not None and balance < float(last_alert_balance):
+                # Alert again if the balance dropped even lower on the same day
+                should_alert = True
+
+            if should_alert:
+                logger.info(f"Sending low balance alert for Afvalpas ({balance} tikken)...")
+                await self.notifier.send_afvalpas_low_balance_alert(
+                    balance_str=balance_str or f"{balance} tikken",
+                    balance_val=balance,
+                    min_tikken=self.afvalpas.min_tikken,
+                    card_number=self.afvalpas.card_number,
+                    municipality=self.afvalpas.municipality
+                )
+                self._save_setting("last_afvalpas_alert_date", today_str)
+                self._save_setting("last_afvalpas_alert_balance", balance)
+        else:
+            # Balance is healthy, reset the alert balance marker
+            if self._get_setting("last_afvalpas_alert_balance") is not None:
+                self._save_setting("last_afvalpas_alert_balance", None)
 
     def _reschedule(self):
-        """Updates the cron jobs with the current reminder_day."""
+        """Updates the cron jobs with the current reminder_day and checks."""
         morning_hour, morning_minute = self.parse_time(MORNING_REMINDER_TIME)
         evening_hour, evening_minute = self.parse_time(EVENING_REMINDER_TIME)
 
@@ -122,7 +233,21 @@ class MarleenScheduler:
             name="Evening Marleen Escalation Reminder",
             replace_existing=True
         )
-        logger.info(f"Rescheduled Marleen reminders to {day.upper()} (morning: {MORNING_REMINDER_TIME}, evening: {EVENING_REMINDER_TIME}).")
+
+        # Schedule Afvalpas daily check
+        afval_hour, afval_minute = self.parse_time(AFVALPAS_CHECK_TIME)
+        self.scheduler.add_job(
+            self.afvalpas_check_job,
+            CronTrigger(hour=afval_hour, minute=afval_minute, timezone=TIMEZONE),
+            id="afvalpas_check",
+            name="Daily Afvalpas Balance Check",
+            replace_existing=True
+        )
+
+        logger.info(
+            f"Rescheduled Marleen reminders to {day.upper()} (morning: {MORNING_REMINDER_TIME}, evening: {EVENING_REMINDER_TIME}) "
+            f"and Afvalpas check to daily at {AFVALPAS_CHECK_TIME}."
+        )
 
     def set_reminder_day(self, new_day: str) -> str:
         """Sets a new reminder day, persists it, and updates scheduler."""
@@ -140,5 +265,6 @@ class MarleenScheduler:
         self.scheduler.start()
         logger.info(
             f"Scheduler started. Morning job set for {self.reminder_day.upper()} at {MORNING_REMINDER_TIME}, "
-            f"Evening job set for {self.reminder_day.upper()} at {EVENING_REMINDER_TIME} ({TIMEZONE})."
+            f"Evening job set for {self.reminder_day.upper()} at {EVENING_REMINDER_TIME}, "
+            f"Afvalpas check daily at {AFVALPAS_CHECK_TIME} ({TIMEZONE})."
         )
