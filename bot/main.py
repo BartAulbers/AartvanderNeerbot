@@ -26,7 +26,7 @@ from bot.config import (
     MORNING_REMINDER_TIME,
     EVENING_REMINDER_TIME
 )
-from bot.marleenkookt import MarleenChecker, is_dish_spicy
+from bot.marleenkookt import MarleenChecker, is_dish_spicy, get_dish_category_info, CATEGORY_ICONS
 from bot.telegram_client import TelegramNotifier
 from bot.scheduler import MarleenScheduler
 from bot.homeassistant import HomeAssistantClient
@@ -141,20 +141,35 @@ def build_menu_keyboard(weeks: List[Dict], current_week_idx: int, selected_dishe
     current_week = next((w for w in weeks if w["week_index"] == current_week_idx), weeks[0] if weeks else None)
     if current_week:
         dishes = current_week.get("dishes", [])
-        for d in dishes:
+        main_dishes = [d for d in dishes if not d.get("is_extra")]
+        extra_dishes = [d for d in dishes if d.get("is_extra")]
+
+        def create_dish_button(d: Dict) -> InlineKeyboardButton:
             idx = d["index"]
             raw_title = d.get("title", f"Gerecht {idx}")
             clean_title = " ".join(raw_title.split())
             is_sel = idx in selected_dishes
             is_spicy = bool(d.get("is_spicy") or is_dish_spicy(d))
             spicy_str = " 🌶️" if is_spicy else ""
+            cat_name, cat_icon, short_label, is_extra = get_dish_category_info(d)
 
-            # Truncate title if long so it fits comfortably on mobile screens (account for pepper emoji)
-            max_len = 34 if is_spicy else 38
-            display_title = clean_title if len(clean_title) <= max_len else clean_title[:max_len - 1].rstrip() + "…"
+            prefix = f"{cat_icon} [{short_label}] " if is_extra else ""
+            max_title_len = 25 if (is_spicy and is_extra) else (28 if is_extra else (34 if is_spicy else 38))
+            display_title = clean_title if len(clean_title) <= max_title_len else clean_title[:max_title_len - 1].rstrip() + "…"
 
-            btn_text = f"✅ {display_title}{spicy_str}" if is_sel else f"⬜ {display_title}{spicy_str}"
-            buttons.append([InlineKeyboardButton(btn_text, callback_data=f"toggle_{current_week_idx}_{idx}")])
+            check = "✅ " if is_sel else "⬜ "
+            btn_text = f"{check}{prefix}{display_title}{spicy_str}"
+            return InlineKeyboardButton(btn_text, callback_data=f"toggle_{current_week_idx}_{idx}")
+
+        if main_dishes and extra_dishes:
+            for d in main_dishes:
+                buttons.append([create_dish_button(d)])
+            buttons.append([InlineKeyboardButton("─── ✨ Extra's & Kinderen ───", callback_data="noop")])
+            for d in extra_dishes:
+                buttons.append([create_dish_button(d)])
+        else:
+            for d in dishes:
+                buttons.append([create_dish_button(d)])
 
     # Action rows: Confirm button on its own full-width row
     sel_count = len(selected_dishes)
@@ -334,7 +349,24 @@ async def kies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if active_selections[chat_id].get("week_index") == week_idx:
                 active_selections[chat_id]["selected"] = set(numbers)
 
-        dishes_str = "\n".join([f"• *{t}*{' 🌶️' if is_dish_spicy(t) else ''}" for t in titles])
+        curr_dishes = {d["index"]: d for d in weeks[week_idx].get("dishes", [])} if (weeks and week_idx < len(weeks)) else {}
+        dishes_lines = []
+        for t_idx, t in enumerate(titles):
+            matched_dish = None
+            if t_idx < len(numbers) and numbers[t_idx] in curr_dishes:
+                matched_dish = curr_dishes[numbers[t_idx]]
+            elif curr_dishes:
+                matched_dish = next((d for d in curr_dishes.values() if d.get("title") == t), None)
+
+            dish_spicy = is_dish_spicy(matched_dish or t)
+            spicy_str = " 🌶️" if dish_spicy else ""
+            if matched_dish and matched_dish.get("is_extra"):
+                cat_name, cat_icon, _, _ = get_dish_category_info(matched_dish)
+                cat_str = f" _({cat_icon} {cat_name})_"
+            else:
+                cat_str = ""
+            dishes_lines.append(f"• *{t}*{spicy_str}{cat_str}")
+        dishes_str = "\n".join(dishes_lines)
         text = (
             f"🎉 *Gelukt! Maaltijden zijn opgeslagen bij MarleenKookt!*\n\n"
             f"Gekozen gerechten:\n{dishes_str}\n\n"
@@ -476,6 +508,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     chat_id = update.effective_chat.id
     user = update.effective_user
+
+    if data == "noop":
+        return
 
     # --- NAVIGATION ---
     if data == "nav_main_menu":
@@ -756,7 +791,24 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 for d in current_week.get("dishes", []):
                     d["is_selected"] = d.get("index") in selected_dishes
 
-            dishes_str = "\n".join([f"• *{t}*{' 🌶️' if is_dish_spicy(t) else ''}" for t in titles])
+            curr_dishes = {d["index"]: d for d in current_week.get("dishes", [])}
+            dishes_lines = []
+            for t_idx, t in enumerate(titles):
+                matched_dish = None
+                if t_idx < len(selected_indices) and selected_indices[t_idx] in curr_dishes:
+                    matched_dish = curr_dishes[selected_indices[t_idx]]
+                elif curr_dishes:
+                    matched_dish = next((d for d in curr_dishes.values() if d.get("title") == t), None)
+
+                dish_spicy = is_dish_spicy(matched_dish or t)
+                spicy_str = " 🌶️" if dish_spicy else ""
+                if matched_dish and matched_dish.get("is_extra"):
+                    cat_name, cat_icon, _, _ = get_dish_category_info(matched_dish)
+                    cat_str = f" _({cat_icon} {cat_name})_"
+                else:
+                    cat_str = ""
+                dishes_lines.append(f"• *{t}*{spicy_str}{cat_str}")
+            dishes_str = "\n".join(dishes_lines)
             result_text = (
                 f"🎉 *Gelukt! Maaltijdkeuze is opgeslagen!*\n\n"
                 f"📅 *{week_label}*\n"

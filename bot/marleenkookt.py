@@ -56,6 +56,69 @@ SPICY_PATTERNS = [
 
 SPICY_REGEX = re.compile('|'.join(SPICY_PATTERNS), re.IGNORECASE)
 
+CATEGORY_ICONS = {
+    "hoofdgerecht": "🍲",
+    "kindergerecht": "👶",
+    "voorgerecht": "🥣",
+    "toetje": "🍰",
+    "maaltijdbowl": "🥗",
+    "ontbijt": "🥐",
+    "bijgerecht": "🥖",
+    "tussendoor": "🍎",
+    "drank": "🧃",
+    "extra": "✨",
+}
+
+CATEGORY_LABELS = {
+    "hoofdgerecht": "Hoofdgerecht",
+    "kindergerecht": "Kindergerecht",
+    "voorgerecht": "Voorgerecht",
+    "toetje": "Toetje",
+    "maaltijdbowl": "Maaltijdbowl",
+    "ontbijt": "Ontbijt",
+    "bijgerecht": "Bijgerecht",
+    "tussendoor": "Tussendoortje",
+    "drank": "Drank",
+    "extra": "Extra",
+}
+
+CATEGORY_SHORT_LABELS = {
+    "kindergerecht": "Kind",
+    "voorgerecht": "Voor",
+    "toetje": "Toetje",
+    "maaltijdbowl": "Bowl",
+    "ontbijt": "Ontbijt",
+    "bijgerecht": "Bij",
+    "tussendoor": "Snack",
+    "drank": "Drank",
+    "extra": "Extra",
+}
+
+
+def get_dish_category_info(dish: Any) -> Tuple[str, str, str, bool]:
+    """
+    Returns (category_name, icon, short_label, is_extra).
+    Accepts dish Dict or category string.
+    """
+    if isinstance(dish, dict):
+        cat = dish.get("category", "")
+        is_extra = bool(dish.get("is_extra"))
+    elif isinstance(dish, str):
+        cat = dish
+        is_extra = cat.lower() != "hoofdgerecht"
+    else:
+        cat = ""
+        is_extra = False
+
+    cat_lower = (cat or "").lower().strip()
+    if not cat_lower:
+        cat_lower = "extra" if is_extra else "hoofdgerecht"
+
+    icon = CATEGORY_ICONS.get(cat_lower, "✨" if is_extra else "🍲")
+    cat_label = CATEGORY_LABELS.get(cat_lower, cat if cat else ("Extra" if is_extra else "Hoofdgerecht"))
+    short_label = CATEGORY_SHORT_LABELS.get(cat_lower, cat_label[:6])
+    return cat_label, icon, short_label, is_extra
+
 
 def is_dish_spicy(dish_or_title: Any) -> bool:
     """
@@ -289,13 +352,70 @@ class MarleenChecker:
                     # Extract all dishes on this week
                     dishes = await page.evaluate('''() => {
                         const results = [];
-                        const buttons = Array.from(document.querySelectorAll("button[aria-label='Maaltijd toevoegen'], button[aria-label='Meer']"));
+                        const buttons = Array.from(document.querySelectorAll("button[aria-label='Maaltijd toevoegen'], button[aria-label='Extra toevoegen'], button[aria-label='Meer']"));
+
+                        // Locate Extra's section heading if present
+                        const allElements = Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, div, span, p"));
+                        const extrasHeading = allElements.find(el => {
+                            if (el.children.length > 2) return false;
+                            const t = (el.innerText || "").trim().toLowerCase();
+                            return t === "extra's" || t === "extras" || t === "extra’s";
+                        });
+
+                        const catPatterns = [
+                            { cat: "Kindergerecht", regex: /^kinder(gerecht)?$/i },
+                            { cat: "Voorgerecht", regex: /^voorgerecht$/i },
+                            { cat: "Maaltijdbowl", regex: /^maaltijdbowl$/i },
+                            { cat: "Ontbijt", regex: /^ontbijt$/i },
+                            { cat: "Toetje", regex: /^(toetje|dessert|nagerecht)$/i },
+                            { cat: "Bijgerecht", regex: /^bijgerecht$/i },
+                            { cat: "Tussendoor", regex: /^(tussendoortje?|snack)$/i },
+                            { cat: "Drank", regex: /^(drank|sap|smoothie)$/i }
+                        ];
+
                         for (let i = 0; i < buttons.length; i++) {
                             const btn = buttons[i];
                             let card = btn.closest(".group") || btn.closest(".relative") || btn.parentElement.parentElement;
                             let heading = card.querySelector("h2, h3, h4, [class*='font-bold'], [class*='font-semibold']");
                             let title = heading ? heading.innerText.trim() : card.innerText.split("\\n")[0].trim();
                             
+                            // Check if card appears after Extra's heading
+                            const isAfterExtras = extrasHeading ? Boolean(extrasHeading.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING) : false;
+
+                            // Detect category from card elements or lines
+                            let detectedCategory = "";
+                            const innerEls = Array.from(card.querySelectorAll("p, span, div, h4, h5, [class*='subtitle'], [class*='category']"));
+                            for (const el of innerEls) {
+                                if (el.children.length === 0) {
+                                    const txt = (el.innerText || "").trim();
+                                    for (const cp of catPatterns) {
+                                        if (cp.regex.test(txt)) {
+                                            detectedCategory = cp.cat;
+                                            break;
+                                        }
+                                    }
+                                    if (detectedCategory) break;
+                                }
+                            }
+                            if (!detectedCategory) {
+                                const lines = (card.innerText || "").split("\\n").map(l => l.trim()).filter(Boolean);
+                                for (const l of lines) {
+                                    for (const cp of catPatterns) {
+                                        if (cp.regex.test(l)) {
+                                            detectedCategory = cp.cat;
+                                            break;
+                                        }
+                                    }
+                                    if (detectedCategory) break;
+                                }
+                            }
+
+                            const isExtra = isAfterExtras || Boolean(detectedCategory);
+                            let category = detectedCategory;
+                            if (!category) {
+                                category = isExtra ? "Extra" : "Hoofdgerecht";
+                            }
+
                             // Check if minus button exists (indicates item has quantity selected!)
                             const allButtons = Array.from(card.querySelectorAll("button"));
                             const hasMinus = allButtons.some(b => b.getAttribute("aria-label") === "Minder" || b.innerText.includes("−") || b.innerText.includes("-"));
@@ -312,11 +432,16 @@ class MarleenChecker:
                                 }
                             }
 
-                            // Extract badges/tags and deduplicate
+                            // Extract badges/tags and deduplicate (filter out category name and generic 'Extra')
                             const rawTags = Array.from(card.querySelectorAll("span, [class*='badge']"))
                                 .map(s => s.innerText.trim())
                                 .filter(t => t.length > 0 && t !== "+" && t !== "−" && t !== "-" && t !== title && !/^[0-9]+$/.test(t));
-                            const tags = Array.from(new Set(rawTags));
+                            const tags = Array.from(new Set(rawTags)).filter(t => {
+                                const tl = t.toLowerCase();
+                                if (tl === category.toLowerCase()) return false;
+                                if (tl === "extra" || tl === "extra's") return false;
+                                return true;
+                            });
 
                             // Extract description / subtitle and full card text
                             const descEl = card.querySelector("p, [class*='description'], [class*='subtitle'], [class*='text-sm'], [class*='text-gray']");
@@ -336,7 +461,9 @@ class MarleenChecker:
                                 has_spicy_icon: hasSpicyIcon,
                                 tags: tags.slice(0, 4),
                                 is_selected: hasMinus || quantity > 0,
-                                quantity: quantity
+                                quantity: quantity,
+                                category: category,
+                                is_extra: isExtra
                             });
                         }
                         return results;
@@ -409,7 +536,7 @@ class MarleenChecker:
 
                 # Extract titles for all dishes on page
                 dishes = await page.evaluate('''() => {
-                    const buttons = Array.from(document.querySelectorAll("button[aria-label='Maaltijd toevoegen'], button[aria-label='Meer']"));
+                    const buttons = Array.from(document.querySelectorAll("button[aria-label='Maaltijd toevoegen'], button[aria-label='Extra toevoegen'], button[aria-label='Meer']"));
                     return buttons.map((btn, i) => {
                         let card = btn.closest(".group") || btn.closest(".relative") || btn.parentElement.parentElement;
                         let heading = card.querySelector("h2, h3, h4, [class*='font-bold'], [class*='font-semibold']");
@@ -419,7 +546,7 @@ class MarleenChecker:
 
                 selected_titles = []
                 # Click the add button for each requested dish
-                add_buttons = page.locator("button[aria-label='Maaltijd toevoegen'], button[aria-label='Meer']")
+                add_buttons = page.locator("button[aria-label='Maaltijd toevoegen'], button[aria-label='Extra toevoegen'], button[aria-label='Meer']")
                 total_buttons = await add_buttons.count()
 
                 for idx in dish_indices:

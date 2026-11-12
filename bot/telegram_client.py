@@ -4,7 +4,7 @@ from typing import Optional, Dict, Any, List
 from telegram import Bot, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.constants import ParseMode
 from bot.config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
-from bot.marleenkookt import is_dish_spicy
+from bot.marleenkookt import is_dish_spicy, get_dish_category_info, CATEGORY_ICONS
 
 logger = logging.getLogger(__name__)
 
@@ -85,20 +85,25 @@ class TelegramNotifier:
 
         if chosen_dishes:
             total_count = len(chosen_dishes)
-            count_label = "maaltijd" if total_count == 1 else "maaltijden"
+            count_label = "item" if total_count == 1 else "items"
             text += f"🥘 *Jullie huidige selectie ({total_count} {count_label}):*\n"
             for d in chosen_dishes:
                 title_clean = d.get("title", "").replace("*", "").replace("_", " ").strip()
                 spicy_badge = " 🌶️" if (d.get("is_spicy") or is_dish_spicy(d)) else ""
-                text += f"• *{title_clean}*{spicy_badge}\n"
-            text += "\n━━━━━━━━━━━━━━━━━━━━\n*Alle beschikbare gerechten:*\n"
+                cat_name, cat_icon, _, is_extra = get_dish_category_info(d)
+                cat_tag = f" _({cat_icon} {cat_name})_" if is_extra else ""
+                text += f"• *{title_clean}*{spicy_badge}{cat_tag}\n"
+            text += "\n━━━━━━━━━━━━━━━━━━━━\n"
             text += "_(Dikgedrukt met ✅ = geselecteerd · 🌶️ = pittig/bevat peper)_\n\n"
         else:
             text += "*(Nog geen maaltijden geselecteerd voor deze week)*\n\n"
-            text += "━━━━━━━━━━━━━━━━━━━━\n*Alle beschikbare gerechten:*\n"
+            text += "━━━━━━━━━━━━━━━━━━━━\n"
             text += "_(Dikgedrukt met ✅ = geselecteerd · 🌶️ = pittig/bevat peper)_\n\n"
 
-        for d in dishes:
+        main_dishes = [d for d in dishes if not d.get("is_extra")]
+        extra_dishes = [d for d in dishes if d.get("is_extra")]
+
+        def render_dish(d: Dict[str, Any]) -> str:
             idx = d.get("index", 1)
             emoji = num_emojis[idx - 1] if idx <= len(num_emojis) else f"{idx}."
             raw_title = d.get("title", f"Gerecht {idx}")
@@ -111,19 +116,35 @@ class TelegramNotifier:
             else:
                 is_sel = d.get("is_selected", False)
 
-            # Selected dishes are BOLD with checkmark, unselected are plain text
             if is_sel:
                 title_line = f"✅ {emoji} *{title}*{spicy_badge}"
             else:
                 title_line = f"{emoji} {title}{spicy_badge}"
 
+            cat_name, cat_icon, _, is_extra = get_dish_category_info(d)
             raw_tags = d.get("tags", [])
             safe_tags = [t.replace("*", "").replace("_", " ").strip() for t in raw_tags]
             if dish_is_spicy and not any("pittig" in t.lower() for t in safe_tags):
                 safe_tags.append("Pittig 🌶️")
-            tags = " · ".join([t for t in safe_tags if t])
-            tags_str = f"   _{tags}_\n" if tags else ""
-            text += f"{title_line}\n{tags_str}"
+
+            all_tags = []
+            if is_extra:
+                all_tags.append(f"{cat_icon} {cat_name}")
+            all_tags.extend([t for t in safe_tags if t and t.lower() != cat_name.lower() and t.lower() not in ("extra", "extra's")])
+
+            tags_str = f"   _{' · '.join(all_tags)}_\n" if all_tags else ""
+            return f"{title_line}\n{tags_str}"
+
+        if main_dishes and extra_dishes:
+            text += "🍲 *Hoofdgerechten:*\n"
+            for d in main_dishes:
+                text += render_dish(d)
+            text += "\n✨ *Extra's & Kindergerechten:*\n"
+            for d in extra_dishes:
+                text += render_dish(d)
+        else:
+            for d in dishes:
+                text += render_dish(d)
 
         text += (
             "\n━━━━━━━━━━━━━━━━━━━━\n"
