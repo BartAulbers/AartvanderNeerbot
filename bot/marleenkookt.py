@@ -9,11 +9,12 @@ from bot.config import MARLEENKOOKT_EMAIL, MARLEENKOOKT_PASSWORD, DATA_DIR
 logger = logging.getLogger(__name__)
 
 SPICY_PATTERNS = [
-    # Explicit spicy indicators (including light spicy)
+    # Explicit spicy indicators (including light spicy and outspoken dishes)
     r'\b(licht[- ]?)?pittig(e)?\b',
     r'\b(extra\s+)?pittig(e)?\b',
     r'\bspicy\b',
     r'\barrab+iata\b',
+    r'\buitgesproken\b',
 
     # Specific hot peppers (excluding generic black/white pepper)
     r'\b(rode|groene|chili|rawit|cayenne|spaanse)\s*peper(s|tje|tjes)?\b',

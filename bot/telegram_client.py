@@ -124,7 +124,7 @@ class TelegramNotifier:
             cat_name, cat_icon, _, is_extra = get_dish_category_info(d)
             raw_tags = d.get("tags", [])
             safe_tags = [t.replace("*", "").replace("_", " ").strip() for t in raw_tags]
-            if dish_is_spicy and not any("pittig" in t.lower() for t in safe_tags):
+            if dish_is_spicy and not any(k in t.lower() for t in safe_tags for k in ["pittig", "uitgesproken"]):
                 safe_tags.append("Pittig 🌶️")
 
             all_tags = []
