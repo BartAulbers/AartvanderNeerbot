@@ -110,23 +110,47 @@ class MarleenScheduler:
         self._save_setting("last_confirmed_delivery", data)
         logger.info(f"Recorded confirmed delivery in settings: {data}")
 
-    async def morning_job(self):
+    async def morning_job(self, chat_id: Optional[str] = None):
         logger.info("Executing scheduled Morning Job...")
         is_selected, reason, info = await self.checker.check_meals_selected()
         logger.info(f"Morning check result: is_selected={is_selected}, reason={reason}")
 
-        if is_selected is True:
+        # Always check menu details to get exact chosen dishes and verify selection
+        chosen_dishes = []
+        delivery_info = dict(info) if info else {}
+
+        try:
+            menus = await self.checker.get_all_menus()
+            if "weeks" in menus and len(menus["weeks"]) > 0:
+                first_week = menus["weeks"][0]
+                week_dishes = first_week.get("dishes", [])
+                chosen_dishes = [d for d in week_dishes if d.get("is_selected") or (d.get("quantity", 0) > 0)]
+
+                # If check_meals_selected was inconclusive or None, resolve via get_all_menus
+                if is_selected is None:
+                    is_selected = len(chosen_dishes) > 0
+                    logger.info(f"Resolved inconclusive status via get_all_menus: is_selected={is_selected} ({len(chosen_dishes)} dishes)")
+
+                # If delivery_info lacks date, enrich from week label
+                if not delivery_info.get("date") and first_week.get("label"):
+                    delivery_info["date"] = first_week.get("label").split("\n")[0].strip()
+        except Exception as e:
+            logger.error(f"Error fetching menu details during morning_job: {e}", exc_info=True)
+
+        if is_selected is True or (is_selected is None and len(chosen_dishes) > 0):
             self.meals_confirmed_today = True
-            if info and info.get("date"):
-                self.record_confirmed_delivery(info)
-            await self.notifier.send_already_selected_confirmation(info=info)
-        elif is_selected is False:
-            if info and info.get("date"):
-                await self.notifier.send_morning_reminder(info=info)
-            else:
-                logger.warning("Morning check returned False but info has no date; skipping reminder.")
+            if delivery_info and delivery_info.get("date"):
+                self.record_confirmed_delivery(delivery_info)
+            await self.notifier.send_already_selected_confirmation(
+                chat_id=chat_id,
+                info=delivery_info,
+                chosen_dishes=chosen_dishes
+            )
         else:
-            logger.warning(f"Morning check inconclusive or failed ({reason}), skipping reminder to avoid false alarm.")
+            await self.notifier.send_morning_reminder(
+                chat_id=chat_id,
+                info=delivery_info
+            )
 
     async def evening_job(self):
         logger.info("Executing scheduled Evening Job...")

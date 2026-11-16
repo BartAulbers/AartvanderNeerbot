@@ -421,9 +421,13 @@ async def screenshot_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def remind_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manually triggers a morning reminder in the current chat."""
-    _, _, info = await checker.check_meals_selected()
-    await notifier.send_morning_reminder(chat_id=str(update.effective_chat.id), info=info)
+    """Manually triggers the morning check and sends the reminder or chosen overview."""
+    status_msg = await update.message.reply_text("⏳ Bezig met controleren en verzenden van MarleenKookt update...")
+    await scheduler.morning_job(chat_id=str(update.effective_chat.id))
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 async def chatid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -449,15 +453,35 @@ async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     sample_info = {
-        "date": "zondag 1 november",
-        "details": "7 maaltijden beschikbaar · 19:00-20:00",
+        "date": "zondag 22 november",
+        "details": "3 maaltijden gekozen · 19:00-20:00 · Bevestigd",
         "order_url": "https://app.marleenkookt.nl/bestellen"
     }
+    sample_chosen = [
+        {
+            "title": "Sweet Potato Cardamom Stew",
+            "quantity": 2,
+            "is_spicy": True,
+            "is_extra": False,
+            "category": "Hoofdgerecht"
+        },
+        {
+            "title": "Groen(t)e Mac n Cheese",
+            "quantity": 1,
+            "is_spicy": False,
+            "is_extra": True,
+            "category": "Kindergerecht"
+        }
+    ]
 
     await update.message.reply_text("🧪 *Start test van herinneringsberichten...*", parse_mode="Markdown")
     await notifier.send_morning_reminder(chat_id=target_id, info=sample_info)
     await asyncio.sleep(1)
-    await notifier.send_already_selected_confirmation(chat_id=target_id, info=sample_info)
+    await notifier.send_already_selected_confirmation(
+        chat_id=target_id,
+        info=sample_info,
+        chosen_dishes=sample_chosen
+    )
     await asyncio.sleep(1)
     await notifier.send_evening_escalation(chat_id=target_id, info=sample_info)
     await asyncio.sleep(1)

@@ -171,17 +171,46 @@ class TelegramNotifier:
         ])
         return await self.send_message(msg, chat_id, reply_markup=keyboard)
 
-    async def send_already_selected_confirmation(self, chat_id: Optional[str] = None, info: Optional[Dict[str, Any]] = None):
-        date_line = f"📅 *Bezorging:* {info['date']} ({info.get('details', '')})\n\n" if info and info.get('date') else ""
+    async def send_already_selected_confirmation(
+        self,
+        chat_id: Optional[str] = None,
+        info: Optional[Dict[str, Any]] = None,
+        chosen_dishes: Optional[List[Dict[str, Any]]] = None
+    ) -> bool:
+        date_line = f"📅 *Bezorging:* {info['date']} ({info.get('details', '')})\n" if info and info.get('date') else ""
+        link_url = info.get("order_url", "https://app.marleenkookt.nl/bestellen") if info else "https://app.marleenkookt.nl/bestellen"
 
         msg = (
             "✅ *MarleenKookt — Alles geregeld!*\n\n"
-            f"{date_line}"
-            "Jullie maaltijden voor volgende week zijn al geselecteerd.\n"
-            "Lekker bezig! Eet smakelijk alvast. 🥘\n\n"
-            "_Wil je toch iets anders? Bekijk het menu met /menu._"
+            "Goedemorgen! De maaltijden voor volgende week zijn al gekozen. 👌\n\n"
         )
-        return await self.send_message(msg, chat_id)
+        if date_line:
+            msg += f"{date_line}\n"
+
+        if chosen_dishes:
+            total_items = sum(d.get("quantity", 1) for d in chosen_dishes)
+            item_word = "maaltijd" if total_items == 1 else "maaltijden"
+            msg += f"🥘 *Jullie gekozen {item_word} ({total_items}x):*\n"
+            for d in chosen_dishes:
+                title_clean = d.get("title", "").replace("*", "").replace("_", " ").strip()
+                qty = d.get("quantity", 1)
+                qty_str = f"{qty}x " if qty > 1 else ""
+                spicy_badge = " 🌶️" if (d.get("is_spicy") or is_dish_spicy(d)) else ""
+                cat_name, cat_icon, _, is_extra = get_dish_category_info(d)
+                cat_tag = f" _({cat_icon} {cat_name})_" if is_extra else ""
+                msg += f"• {qty_str}*{title_clean}*{spicy_badge}{cat_tag}\n"
+            msg += "\n"
+
+        msg += (
+            "Lekker bezig en eet smakelijk alvast! 🥘\n\n"
+            "_Toch nog iets wijzigen? Dat kan vandaag nog tot 23:59 via de knop hieronder._"
+        )
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 Wijzig keuze in Telegram", callback_data="show_menu_0")],
+            [InlineKeyboardButton("🌐 Open MarleenKookt site", url=link_url)]
+        ])
+        return await self.send_message(msg, chat_id, reply_markup=keyboard)
 
     async def send_evening_escalation(self, chat_id: Optional[str] = None, info: Optional[Dict[str, Any]] = None):
         date_line = f"📅 *Bezorging:* {info['date']} ({info.get('details', '')})\n" if info and info.get('date') else ""
