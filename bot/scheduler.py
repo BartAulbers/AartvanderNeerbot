@@ -115,29 +115,58 @@ class MarleenScheduler:
         is_selected, reason, info = await self.checker.check_meals_selected()
         logger.info(f"Morning check result: is_selected={is_selected}, reason={reason}")
 
-        # Always check menu details to get exact chosen dishes and verify selection
+        # Always check menu details across upcoming weeks to verify selection and retrieve dishes
         chosen_dishes = []
         delivery_info = dict(info) if info else {}
+        target_week_label = ""
+        any_week_has_selection = False
 
         try:
             menus = await self.checker.get_all_menus()
-            if "weeks" in menus and len(menus["weeks"]) > 0:
-                first_week = menus["weeks"][0]
-                week_dishes = first_week.get("dishes", [])
-                chosen_dishes = [d for d in week_dishes if d.get("is_selected") or (d.get("quantity", 0) > 0)]
+            weeks = menus.get("weeks", [])
+            if weeks:
+                target_week = None
+                selected_fallback_week = None
+                # First pass: prefer a non-delivered week with actual chosen dishes
+                for w in weeks:
+                    w_label_lower = w.get("label", "").lower()
+                    if "bezorgd" in w_label_lower:
+                        continue
+                    w_dishes = [d for d in w.get("dishes", []) if d.get("is_selected") or (d.get("quantity", 0) > 0)]
+                    if len(w_dishes) > 0:
+                        target_week = w
+                        chosen_dishes = w_dishes
+                        any_week_has_selection = True
+                        break
+                    if w.get("is_week_selected") and not selected_fallback_week:
+                        selected_fallback_week = w
 
-                # If check_meals_selected was inconclusive or None, resolve via get_all_menus
-                if is_selected is None:
-                    is_selected = len(chosen_dishes) > 0
-                    logger.info(f"Resolved inconclusive status via get_all_menus: is_selected={is_selected} ({len(chosen_dishes)} dishes)")
+                # Second pass: fall back to a week marked as selected in its tab label
+                if not target_week and selected_fallback_week:
+                    target_week = selected_fallback_week
+                    any_week_has_selection = True
 
-                # If delivery_info lacks date, enrich from week label
-                if not delivery_info.get("date") and first_week.get("label"):
-                    delivery_info["date"] = first_week.get("label").split("\n")[0].strip()
+                # If no week had selected meals, select the first active (non-delivered) week
+                if not target_week:
+                    for w in weeks:
+                        if "bezorgd" not in w.get("label", "").lower():
+                            target_week = w
+                            break
+                    if not target_week:
+                        target_week = weeks[0]
+
+                if target_week:
+                    target_week_label = target_week.get("label", "").split("\n")[0].strip()
+                    if not delivery_info.get("date") and target_week_label:
+                        delivery_info["date"] = target_week_label
         except Exception as e:
             logger.error(f"Error fetching menu details during morning_job: {e}", exc_info=True)
 
-        if is_selected is True or (is_selected is None and len(chosen_dishes) > 0):
+        # Consider meals confirmed if dashboard returned True, or dishes were found, or week tab was marked selected
+        meals_confirmed = (is_selected is True) or any_week_has_selection or (len(chosen_dishes) > 0)
+        logger.info(f"Morning final confirmation evaluation: meals_confirmed={meals_confirmed} (is_selected={is_selected}, any_week_has_selection={any_week_has_selection}, dishes={len(chosen_dishes)})")
+
+        if meals_confirmed:
             self.meals_confirmed_today = True
             if delivery_info and delivery_info.get("date"):
                 self.record_confirmed_delivery(delivery_info)
@@ -169,6 +198,19 @@ class MarleenScheduler:
             if info and info.get("date"):
                 self.record_confirmed_delivery(info)
             return
+
+        # Double check via get_all_menus before escalating to prevent false alarm
+        try:
+            menus = await self.checker.get_all_menus()
+            for w in menus.get("weeks", []):
+                w_dishes = [d for d in w.get("dishes", []) if d.get("is_selected") or (d.get("quantity", 0) > 0)]
+                if len(w_dishes) > 0 or w.get("is_week_selected"):
+                    logger.info(f"Evening check: found chosen dishes in {w.get('label')}, skipping escalation.")
+                    if info and info.get("date"):
+                        self.record_confirmed_delivery(info)
+                    return
+        except Exception as e:
+            logger.error(f"Error double-checking menu in evening_job: {e}")
 
         if is_selected is None:
             logger.warning(f"Evening check failed or inconclusive ({reason}), skipping escalation to avoid false alarm.")

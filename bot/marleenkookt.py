@@ -243,6 +243,7 @@ class MarleenChecker:
                 deliveries = await page.evaluate('''() => {
                     const results = [];
                     const dayRegex = /(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag)\\s+\\d+/i;
+                    const deliveryContextRegex = /(maaltijd|box|kiezen|gekozen|komt eraan|bezorg|bevestigd|wijzig|geselecteerd|opgeslagen|\\b\\d{1,2}:\\d{2}\\b)/i;
                     
                     // Look in cards, links, buttons, and sections
                     const elements = Array.from(document.querySelectorAll("button, a, div.relative, [class*='card'], article, section"));
@@ -253,13 +254,19 @@ class MarleenChecker:
                         if (lines.length >= 2) {
                             const dateIndex = lines.findIndex(l => dayRegex.test(l));
                             if (dateIndex !== -1 && dateIndex <= 2) {
+                                // Skip page greeting headers like "WOENSDAG 2 DECEMBER / Goedemorgen, Anne"
+                                const detailsLines = lines.filter((_, idx) => idx !== dateIndex);
+                                const detailsText = detailsLines.join(" · ");
+                                if (!deliveryContextRegex.test(detailsText)) {
+                                    continue;
+                                }
+
                                 const date = lines[dateIndex];
                                 if (!results.some(r => r.date === date)) {
                                     const href = el.getAttribute("href") || (el.querySelector("a") ? el.querySelector("a").getAttribute("href") : null);
-                                    const detailsLines = lines.filter((_, idx) => idx !== dateIndex);
                                     results.push({
                                         date: date,
-                                        details: detailsLines.join(" · "),
+                                        details: detailsText,
                                         rawText: text,
                                         href: href
                                     });
@@ -276,10 +283,11 @@ class MarleenChecker:
 
                 # Find the first upcoming box that has not been delivered yet
                 # Filter out boxes that are already past/delivered ('Bezorgd')
+                past_indicators = ["bezorgd", "afgeleverd", "geleverd", "afgerond", "voltooid"]
                 active_deliveries = []
                 for d in deliveries:
                     text_lower = d["rawText"].lower()
-                    if "bezorgd" in text_lower or "afgeleverd" in text_lower:
+                    if any(pi in text_lower for pi in past_indicators):
                         continue
                     active_deliveries.append(d)
 
@@ -303,13 +311,20 @@ class MarleenChecker:
 
                 target_text = target["rawText"].lower()
 
+                # Keywords indicating meals are already chosen or confirmed
+                positive_indicators = [
+                    "komt eraan", "gekozen", "bevestigd", "keuze wijzigen",
+                    "wijzig keuze", "geselecteerd", "opgeslagen", "in je box", "in jouw box"
+                ]
+                has_positive = any(p in target_text for p in positive_indicators)
+
                 # Check if this box is already chosen / on its way
-                if "komt eraan" in target_text or "gekozen" in target_text or "bevestigd" in target_text:
+                if has_positive:
                     return True, f"Al geregeld voor eerstvolgende levering: {date_str} ({details})", info
                 elif "nog kiezen" in target_text:
                     return False, f"Nog niet gekozen voor eerstvolgende levering: {date_str} ({details})", info
                 else:
-                    return False, f"Status niet eenduidig voor eerstvolgende levering: {date_str}", info
+                    return None, f"Status niet eenduidig voor eerstvolgende levering: {date_str}", info
 
             except Exception as e:
                 logger.error(f"Error checking meal status: {e}", exc_info=True)
@@ -329,26 +344,34 @@ class MarleenChecker:
                 headless=True,
                 args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
             )
-            context = await browser.new_context(
-                viewport={"width": 1280, "height": 900},
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            )
+            context_kwargs = {
+                "viewport": {"width": 1280, "height": 900},
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            }
+            if os.path.exists(self.storage_state_path):
+                context_kwargs["storage_state"] = self.storage_state_path
+            context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
 
             try:
                 await self._login_and_navigate(page, "https://app.marleenkookt.nl/bestellen")
 
-                # Locate week tabs
-                week_btns = page.locator("button:has-text('Week ')")
-                week_count = await week_btns.count()
+                # Locate week and menu tabs in the top navigation container
+                tabs_locator = page.locator("div.inline-flex button").filter(
+                    has_text=re.compile(r'(week|menu|\b\d+\s+(jan|feb|mrt|apr|mei|jun|jul|aug|sep|okt|nov|dec))', re.I)
+                )
+                week_count = await tabs_locator.count()
 
                 weeks_data = []
-                for w_idx in range(min(week_count, 3)):  # Normally 3 upcoming weeks
-                    btn = week_btns.nth(w_idx)
+                for w_idx in range(week_count):
+                    btn = tabs_locator.nth(w_idx)
+                    # Always explicitly click the tab (including the first tab) to ensure dishes are active
+                    await btn.click()
+                    await page.wait_for_timeout(1500)
+
                     btn_text = (await btn.inner_text()).replace("\n", " ").strip()
-                    if w_idx > 0:
-                        await btn.click()
-                        await page.wait_for_timeout(1200)
+                    btn_text_lower = btn_text.lower()
+                    is_week_selected = "al gekozen" in btn_text_lower or "gekozen" in btn_text_lower or "bevestigd" in btn_text_lower
 
                     # Extract all dishes on this week
                     dishes = await page.evaluate('''() => {
@@ -376,7 +399,20 @@ class MarleenChecker:
 
                         for (let i = 0; i < buttons.length; i++) {
                             const btn = buttons[i];
-                            let card = btn.closest(".group") || btn.closest(".relative") || btn.parentElement.parentElement;
+                            let card = btn.closest(".group");
+                            if (!card) {
+                                let candidate = btn.parentElement;
+                                for (let depth = 0; depth < 6 && candidate; depth++) {
+                                    if (candidate.querySelector("h2, h3, h4, [class*='font-bold'], [class*='font-semibold']")) {
+                                        card = candidate;
+                                        break;
+                                    }
+                                    candidate = candidate.parentElement;
+                                }
+                            }
+                            if (!card) {
+                                card = btn.closest(".relative") || btn.parentElement.parentElement;
+                            }
                             let heading = card.querySelector("h2, h3, h4, [class*='font-bold'], [class*='font-semibold']");
                             let title = heading ? heading.innerText.trim() : card.innerText.split("\\n")[0].trim();
                             
@@ -417,12 +453,16 @@ class MarleenChecker:
                                 category = isExtra ? "Extra" : "Hoofdgerecht";
                             }
 
-                            // Check if minus button exists (indicates item has quantity selected!)
+                            // Check if minus button exists or if '+' button is already 'Meer' (indicates item has quantity selected!)
+                            const isMeer = (btn.getAttribute("aria-label") || "").toLowerCase() === "meer";
                             const allButtons = Array.from(card.querySelectorAll("button"));
-                            const hasMinus = allButtons.some(b => b.getAttribute("aria-label") === "Minder" || b.innerText.includes("−") || b.innerText.includes("-"));
+                            const hasMinus = allButtons.some(b => {
+                                const lbl = (b.getAttribute("aria-label") || "").toLowerCase();
+                                return lbl === "minder" || lbl.includes("verwijder") || b.innerText.includes("−") || b.innerText.includes("-");
+                            });
 
                             let quantity = 0;
-                            if (hasMinus) {
+                            if (hasMinus || isMeer) {
                                 quantity = 1;
                                 const textLines = card.innerText.split("\\n").map(l => l.trim());
                                 for (const l of textLines) {
@@ -461,7 +501,7 @@ class MarleenChecker:
                                 raw_text: rawText,
                                 has_spicy_icon: hasSpicyIcon,
                                 tags: tags.slice(0, 4),
-                                is_selected: hasMinus || quantity > 0,
+                                is_selected: hasMinus || isMeer || quantity > 0,
                                 quantity: quantity,
                                 category: category,
                                 is_extra: isExtra
@@ -477,6 +517,7 @@ class MarleenChecker:
                     weeks_data.append({
                         "week_index": w_idx,
                         "label": btn_text,
+                        "is_week_selected": is_week_selected,
                         "dishes": dishes
                     })
 
@@ -487,9 +528,15 @@ class MarleenChecker:
             finally:
                 await browser.close()
 
-    async def select_and_save_meals(self, dish_indices: List[int], week_index: int = 0) -> Tuple[bool, str, List[str]]:
+    async def select_and_save_meals(
+        self,
+        dish_indices: List[int],
+        week_index: int = 0,
+        target_label: Optional[str] = None
+    ) -> Tuple[bool, str, List[str]]:
         """
         Selects dishes by their 1-based index for a specific week and clicks 'Opslaan'.
+        Matches target week by label/date when provided, falling back to week_index.
         
         Returns:
             Tuple[bool, str, List[str]]:
@@ -506,20 +553,51 @@ class MarleenChecker:
                 headless=True,
                 args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
             )
-            context = await browser.new_context(
-                viewport={"width": 1280, "height": 900},
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            )
+            context_kwargs = {
+                "viewport": {"width": 1280, "height": 900},
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            }
+            if os.path.exists(self.storage_state_path):
+                context_kwargs["storage_state"] = self.storage_state_path
+            context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
 
             try:
                 await self._login_and_navigate(page, "https://app.marleenkookt.nl/bestellen")
 
-                # Switch to desired week if needed
-                week_btns = page.locator("button:has-text('Week ')")
-                week_count = await week_btns.count()
-                if week_index < week_count:
-                    await week_btns.nth(week_index).click()
+                # Locate available week and menu tabs
+                tabs_locator = page.locator("div.inline-flex button").filter(
+                    has_text=re.compile(r'(week|menu|\b\d+\s+(jan|feb|mrt|apr|mei|jun|jul|aug|sep|okt|nov|dec))', re.I)
+                )
+                tab_count = await tabs_locator.count()
+
+                target_tab_idx = None
+                labels = []
+                for i in range(tab_count):
+                    t_text = (await tabs_locator.nth(i).inner_text()).replace("\n", " ").strip()
+                    labels.append(t_text)
+
+                if target_label:
+                    clean_target = target_label.lower()
+                    date_match = re.search(r'\b\d+\s*(jan|feb|mrt|apr|mei|jun|jul|aug|sep|okt|nov|dec)\b', clean_target)
+                    for i, l in enumerate(labels):
+                        l_lower = l.lower()
+                        if date_match and date_match.group(0).replace(" ", "") in l_lower.replace(" ", ""):
+                            target_tab_idx = i
+                            break
+                        elif "kerst" in clean_target and "kerst" in l_lower:
+                            target_tab_idx = i
+                            break
+
+                if target_tab_idx is None:
+                    # If user targeted a specific date/week that no longer exists on MarleenKookt:
+                    if target_label and ("week " in target_label.lower() or any(m in target_label.lower() for m in ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"])):
+                        return False, f"De gekozen week ('{target_label.splitlines()[0].strip()}') is niet meer beschikbaar op MarleenKookt (mogelijk al verstreken). Open het menu opnieuw via /maaltijden om de actuele weken te zien.", []
+                    target_tab_idx = week_index if week_index < tab_count else 0
+
+                if tab_count > 0:
+                    logger.info(f"Switching to target tab #{target_tab_idx}: '{labels[target_tab_idx] if target_tab_idx < len(labels) else target_tab_idx}'")
+                    await tabs_locator.nth(target_tab_idx).click()
                     await page.wait_for_timeout(2000)
 
                 # Reset any already added items to start fresh

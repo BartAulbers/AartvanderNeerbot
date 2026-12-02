@@ -2,7 +2,8 @@ import asyncio
 import logging
 import re
 import sys
-from typing import Dict, List, Set
+import time
+from typing import Dict, List, Set, Any, Optional
 from telegram import (
     Update,
     InlineKeyboardMarkup,
@@ -46,8 +47,14 @@ afvalpas = AfvalpasClient()
 scheduler = MarleenScheduler(notifier=notifier, checker=checker, afvalpas=afvalpas)
 hass = HomeAssistantClient()
 
-# Cache for scraped menus: {"data": {...}}
-cached_menus = {}
+# Cache for scraped menus: {"data": [...], "timestamp": float}
+cached_menus: Dict[str, Any] = {}
+MENU_CACHE_TTL = 900  # 15 minutes TTL to prevent stale weeks across days
+
+
+def is_menu_cache_valid() -> bool:
+    """Returns True if cached_menus has data and is fresher than MENU_CACHE_TTL."""
+    return bool(cached_menus.get("data") and (time.time() - cached_menus.get("timestamp", 0) < MENU_CACHE_TTL))
 
 # Active meal selections in chat: {chat_id: {"week_index": int, "selected": set(int)}}
 active_selections: Dict[int, Dict] = {}
@@ -131,7 +138,7 @@ def build_menu_keyboard(weeks: List[Dict], current_week_idx: int, selected_dishe
     for w in weeks:
         w_idx = w["week_index"]
         label = w["label"].split("\n")[0].strip()
-        label_short = re.sub(r'\s+(Nog|Al|Bezorgd).*$', '', label).strip()
+        label_short = re.sub(r'\s+(Nog|Al|Bezorgd|Bevestigd|Gekozen|Bestellen).*$', '', label, flags=re.I).strip()
         prefix = "🔘 " if w_idx == current_week_idx else ""
         week_row.append(InlineKeyboardButton(f"{prefix}{label_short}", callback_data=f"menu_week_{w_idx}"))
     if week_row:
@@ -283,6 +290,7 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     cached_menus["data"] = menus["weeks"]
+    cached_menus["timestamp"] = time.time()
 
     current_week_idx = 0
     current_week = menus["weeks"][0]
@@ -333,11 +341,24 @@ async def kies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Geen geldige nummers gevonden. Typ bijv: `/kies 1, 2, 4`", parse_mode="Markdown")
         return
 
+    # Ensure menu cache is fresh
+    if not is_menu_cache_valid():
+        fresh = await checker.get_all_menus()
+        if "weeks" in fresh:
+            cached_menus["data"] = fresh["weeks"]
+            cached_menus["timestamp"] = time.time()
+
+    weeks = cached_menus.get("data", [])
+    target_label = None
+    if weeks and week_idx < len(weeks):
+        target_label = weeks[week_idx].get("label")
+
+    display_week = target_label.splitlines()[0].strip() if target_label else f"week {week_idx + 1}"
     status_msg = await update.message.reply_text(
-        f"⏳ Bezig met inloggen en selecteren van gerechten `{numbers}` voor week {week_idx + 1}..."
+        f"⏳ Bezig met inloggen en selecteren van gerechten `{numbers}` voor {display_week}..."
     )
 
-    success, msg, titles = await checker.select_and_save_meals(numbers, week_index=week_idx)
+    success, msg, titles = await checker.select_and_save_meals(numbers, week_index=week_idx, target_label=target_label)
 
     if success:
         weeks = cached_menus.get("data")
@@ -348,6 +369,11 @@ async def kies_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             active_selections[chat_id].setdefault("weeks", {})[week_idx] = set(numbers)
             if active_selections[chat_id].get("week_index") == week_idx:
                 active_selections[chat_id]["selected"] = set(numbers)
+
+        # Record confirmed delivery so evening check won't alert
+        current_label = (weeks[week_idx].get("label", "") if (weeks and week_idx < len(weeks)) else f"Week {week_idx + 1}").split("\n")[0].strip()
+        scheduler.record_confirmed_delivery({"date": current_label, "details": f"{len(numbers)} maaltijden gekozen"})
+        scheduler.meals_confirmed_today = True
 
         curr_dishes = {d["index"]: d for d in weeks[week_idx].get("dishes", [])} if (weeks and week_idx < len(weeks)) else {}
         dishes_lines = []
@@ -386,6 +412,29 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Performs an on-demand check on MarleenKookt."""
     status_msg = await update.message.reply_text("⏳ Bezig met controleren van MarleenKookt...")
     is_selected, reason, info = await checker.check_meals_selected()
+
+    # If not definitively True, double check via get_all_menus
+    if is_selected is not True:
+        try:
+            menus = await checker.get_all_menus()
+            for w in menus.get("weeks", []):
+                w_label_lower = w.get("label", "").lower()
+                if "bezorgd" in w_label_lower:
+                    continue
+                w_dishes = [d for d in w.get("dishes", []) if d.get("is_selected") or (d.get("quantity", 0) > 0)]
+                if len(w_dishes) > 0 or w.get("is_week_selected"):
+                    is_selected = True
+                    w_label = w.get("label", "").split("\n")[0].strip()
+                    dish_count = len(w_dishes)
+                    count_str = f" ({dish_count} maaltijden)" if dish_count > 0 else ""
+                    reason = f"Gekozen maaltijden gevonden voor {w_label}{count_str}."
+                    if not info:
+                        info = {"date": w_label}
+                    elif not info.get("date"):
+                        info["date"] = w_label
+                    break
+        except Exception as e:
+            logger.error(f"Error double-checking menu during status_command: {e}")
 
     order_url = info.get("order_url", "https://app.marleenkookt.nl/bestellen") if info else "https://app.marleenkookt.nl/bestellen"
     date_info = f"\n📅 *Levering:* {info['date']} ({info.get('details', '')})" if info and info.get('date') else ""
@@ -633,6 +682,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "marleen_check_status":
         await query.edit_message_text("⏳ Bezig met controleren van MarleenKookt...")
         is_selected, reason, info = await checker.check_meals_selected()
+
+        # If not definitively True, double check via get_all_menus
+        if is_selected is not True:
+            try:
+                menus = await checker.get_all_menus()
+                for w in menus.get("weeks", []):
+                    w_label_lower = w.get("label", "").lower()
+                    if "bezorgd" in w_label_lower:
+                        continue
+                    w_dishes = [d for d in w.get("dishes", []) if d.get("is_selected") or (d.get("quantity", 0) > 0)]
+                    if len(w_dishes) > 0 or w.get("is_week_selected"):
+                        is_selected = True
+                        w_label = w.get("label", "").split("\n")[0].strip()
+                        dish_count = len(w_dishes)
+                        count_str = f" ({dish_count} maaltijden)" if dish_count > 0 else ""
+                        reason = f"Gekozen maaltijden gevonden voor {w_label}{count_str}."
+                        if not info:
+                            info = {"date": w_label}
+                        elif not info.get("date"):
+                            info["date"] = w_label
+                        break
+            except Exception as e:
+                logger.error(f"Error double-checking menu during marleen_check_status: {e}")
+
         date_info = f"\n📅 *Levering:* {info['date']} ({info.get('details', '')})" if info and info.get('date') else ""
         if is_selected is True:
             if info and info.get("date"):
@@ -697,7 +770,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_state["week_index"] = w_idx
 
         weeks = cached_menus.get("data")
-        if not weeks or data.startswith("reload_menu_"):
+        if not is_menu_cache_valid() or data.startswith("reload_menu_"):
             await query.edit_message_text(
                 "⏳ *We halen informatie op bij MarleenKookt, een ogenblik geduld alstublieft...*",
                 parse_mode="Markdown"
@@ -706,6 +779,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if "weeks" in fresh:
                 weeks = fresh["weeks"]
                 cached_menus["data"] = weeks
+                cached_menus["timestamp"] = time.time()
             else:
                 await query.edit_message_text(f"❌ Kon het menu niet ophalen: {fresh.get('error', 'Onbekende fout')}")
                 return
@@ -737,7 +811,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dish_idx = int(parts[2])
 
         weeks = cached_menus.get("data")
-        if not weeks:
+        if not is_menu_cache_valid():
             await query.edit_message_text(
                 "⏳ *We halen informatie op bij MarleenKookt, een ogenblik geduld alstublieft...*",
                 parse_mode="Markdown"
@@ -746,6 +820,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if "weeks" in fresh:
                 weeks = fresh["weeks"]
                 cached_menus["data"] = weeks
+                cached_menus["timestamp"] = time.time()
             else:
                 await query.answer("❌ Menu kon niet worden geladen. Probeer /maaltijden opnieuw.", show_alert=True)
                 return
@@ -782,11 +857,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         w_idx = int(data.split("_")[-1])
 
         weeks = cached_menus.get("data")
-        if not weeks:
+        if not is_menu_cache_valid():
             fresh = await checker.get_all_menus()
             if "weeks" in fresh:
                 weeks = fresh["weeks"]
                 cached_menus["data"] = fresh["weeks"]
+                cached_menus["timestamp"] = time.time()
             else:
                 await query.answer("❌ Menu kon niet worden geladen.", show_alert=True)
                 return
@@ -807,13 +883,21 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown"
         )
 
-        success, msg, titles = await checker.select_and_save_meals(selected_indices, week_index=w_idx)
+        success, msg, titles = await checker.select_and_save_meals(
+            selected_indices,
+            week_index=w_idx,
+            target_label=week_label
+        )
 
         if success:
             # Update cache so newly saved meals are reflected as selected
             if weeks and w_idx < len(weeks):
                 for d in current_week.get("dishes", []):
                     d["is_selected"] = d.get("index") in selected_dishes
+
+            # Record confirmed delivery so evening check won't alert
+            scheduler.record_confirmed_delivery({"date": week_label.split("\n")[0].strip(), "details": f"{len(selected_indices)} maaltijden gekozen"})
+            scheduler.meals_confirmed_today = True
 
             curr_dishes = {d["index"]: d for d in current_week.get("dishes", [])}
             dishes_lines = []

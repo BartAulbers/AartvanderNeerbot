@@ -1,7 +1,15 @@
 import os
-from dotenv import load_dotenv
+from dotenv import load_dotenv, find_dotenv
 
-load_dotenv()
+# Robustly find .env or env
+dotenv_file = find_dotenv()
+if dotenv_file:
+    load_dotenv(dotenv_file)
+else:
+    for candidate in [".env", "env", os.path.join(os.path.dirname(__file__), "..", ".env"), os.path.join(os.path.dirname(__file__), "..", "env")]:
+        if os.path.exists(candidate):
+            load_dotenv(candidate)
+            break
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8604709697:AAGForn7n3SXUhkrUGgS7c6p7SYMSpZKKa0")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "-5180109170")
@@ -17,6 +25,13 @@ TIMEZONE = os.getenv("TZ", "Europe/Amsterdam")
 
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 
-# Home Assistant Integration
+# Home Assistant Integration (optioneel / legacy)
 HASS_URL = os.getenv("HASS_URL", "")
 HASS_TOKEN = os.getenv("HASS_TOKEN", "")
+
+# Afvalpas Integratie (Mijn Kliko / Ouder-Amstel)
+AFVALPAS_CARD_NUMBER = os.getenv("AFVALPAS_CARD_NUMBER", "")
+AFVALPAS_PASSWORD = os.getenv("AFVALPAS_PASSWORD", "")
+AFVALPAS_MUNICIPALITY = os.getenv("AFVALPAS_MUNICIPALITY", "ouderamstel")
+AFVALPAS_MIN_TIKKEN = int(os.getenv("AFVALPAS_MIN_TIKKEN", "3"))
+AFVALPAS_CHECK_TIME = os.getenv("AFVALPAS_CHECK_TIME", "10:00")

@@ -5,9 +5,12 @@ __pycache__/
 
 # Environment variables & secrets
 .env
+.env.*
+env
 
 # Persistent storage & browser profiles
-data/
+data/*
+!data/.gitkeep
 *.png
 *.html
 *.json
